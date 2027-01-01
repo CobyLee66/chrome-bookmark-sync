@@ -149,6 +149,38 @@ npm run build
 - **高风险按钮样式**：清除本地文件夹绑定、回滚到此版本、恢复备份、执行整理清理、确认大额删除等清除/删除/覆盖类高风险操作统一使用实心红色按钮（`btn-danger`），尺寸与同组普通按钮一致。
 - **历史整理**：手动触发的清理会把过期的老 commit 和不再引用的快照做安全归档——本地移入 `_archive/` 目录，微云通过 `delete_completely=false` **移入微云回收站**，绝不物理删除。
 
+### 6.1 清空远端仓库（重新开始，不删各端 Chrome 里的书签）
+先分清两份数据：**同步仓库文件**（微云云端目录或本地共享目录里的 `format.json`、`commits/`、`snapshots/`、`refs/`）与 **Chrome 浏览器里的书签**是两份数据。清空仓库文件本身不会删除任何账号 Chrome 里的书签。
+
+> 两个常见误区要避免：
+> 1. **不要**用“在 Chrome 里删光所有书签再点同步”来清空远端——那会提交一次“全部删除”，其它账号一同步也会把书签删掉。
+> 2. **不要只删 `commits/` 而保留旧 `format.json`**：`format.json` 存着 `repoId`，留下它会让客户端拿着旧基线对空目录同步。微云后端在 `repoId` 与本地保存的 `weiyunBinding.repoId` 不一致时会主动拒绝写入（报“云端仓库 ID 与预期 repoId 不一致”），所以清空后**必须重新绑定**。
+
+**第 1 步：清空远端仓库（三选一，推荐前两种）**
+- **方式 A：微云网页手动删除（最简单）**：打开 `https://www.weiyun.com/`，进入扩展设置的云端目录（默认 `BookmarkSync`，自定义过就进你设置的目录），选中 `format.json`、`commits`、`snapshots`、`refs`（有 `_archive` 也一起选中）删除；也可以直接删除整个仓库文件夹（若里面有你的个人文件则只删上述仓库项）。删除会进入**微云回收站**，可恢复。
+- **方式 B：用自带脚本清空（默认只预览，确认后才移入回收站）**：`scripts/clear-weiyun-repo.ts` 只删仓库根目录的 `format.json` / `format(N).json` 以及四个仓库子目录（`commits`、`snapshots`、`refs`、`_archive`）内的文件，仓库根目录的其它个人文件与无关文件夹一律不动；拒绝清微云根目录、非仓库目录拒绝执行、目录不存在时不创建目录直接返回。所有删除均 `delete_completely=false` 移入**微云回收站**。
+
+  PowerShell（密钥不回显、不进命令行历史、不落盘；自定义过云端目录就把两处 `BookmarkSync` 改成你的目录）：
+  ```powershell
+  $sec = Read-Host -AsSecureString "输入微云 API Key"
+  $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+  $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
+  [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
+  # 先预览：只列出将清理的文件数量，不删除任何文件
+  $plain | npm run clear:weiyun -- --cloud-dir BookmarkSync --token-stdin
+  # 确认目录无误后执行：全部移入微云回收站
+  $plain | npm run clear:weiyun -- --cloud-dir BookmarkSync --token-stdin --apply
+  Remove-Variable plain
+  ```
+  如需彻底释放微云空间，再到微云网页「回收站」手动彻底删除对应回收项。
+- **方式 C：本地文件夹仓库**：共享文件夹本身就是本地模式的仓库，直接删除其中 `format.json`、`commits`、`snapshots`、`refs`（Windows 进回收站）即可；之后各账号点「重新选择文件夹」重选它完成重绑（本地绑定不携带旧 `repoId` 校验，`sync.now` 检测到 `repoId` 变化会自动重置基线）。
+
+**第 2 步：各账号重新绑定新仓库（顺序与选择）**
+1. 清空后先暂停点「立即同步」（可把自动同步暂时关掉），在**准备当作新基线的那个账号**（本机书签完整干净）设置页 →「腾讯微云仓库」**重新粘贴一次 API Key**、确认云端目录正确，点「**绑定并启用微云仓库**」。
+2. 如果弹出「绑定校验未通过 / 仓库 ID 不一致」确认框，点「**确定**」强制重新绑定——这是预期现象：旧绑定记着旧 `repoId`，重绑会创建全新的 `format.json` 和新 `repoId`。
+3. 绑定后扩展会自动同步一次：远端空仓库 + 该端本机有书签时，会直接把本机书签作为初始提交推送为新基线。如果这一端本机也是空的，会提示“本地与远端均为空”，整理好本机书签后再点一次「立即同步」即可推送。
+4. 再到**其它账号**做同样的重新粘贴 API Key 绑定：本机书签为空的会自动拉取新远端；本机已有书签的会返回 `needs-onboarding` 进入「首次接入向导」（**不会清空本机书签**），按需选择「以远端为主拉取」（远端字段优先并保留本机额外项合并上传）或「智能合并」（同名目录对齐合并）。除非确定要用某一端覆盖整个新基线，否则不要选「以本机为准」。
+
 ---
 
 ## 7. 权限与隐私说明
@@ -180,6 +212,7 @@ npm run build
 | `npm run e2e:structure` | 真实 Chrome 深层目录、交错顺序、重排/跨目录移动、冲突落点、首次接入策略、按钮样式与自动备份端到端测试 |
 | `npm run e2e:weiyun` | 无桥真实 Chrome 多 Profile 微云 MCP 全链路端到端测试（本地仿真微云） |
 | `npm run smoke:weiyun -- --help` | 查看真实微云 API 手动冒烟脚本用法 |
+| `npm run clear:weiyun -- --help` | 查看微云远端仓库清空脚本用法（默认预览，`--apply` 才移入微云回收站） |
 | `npm run keys:init` | 可选：本地生成新的扩展公钥/私钥（私钥存 `keys/` 已被忽略） |
 
 测试说明：
@@ -220,5 +253,5 @@ $plain | npm run smoke:weiyun -- --token-stdin
 packages/shared/   纯 TS 核心：SHA-256/canonical JSON、三方合并、DAG、本地 diff、安全写入计划、备份、微云上传哈希协议
 extension/         MV3 扩展源码：后台同步引擎、IndexedDB 存储、File System Access 本地仓库、纯 TS 微云 MCP 客户端（fetch + DNR）、React 界面
 e2e/               微云 MCP 仿真服务、多 Profile Chrome 测试工具、目录选择 UI 自动化脚本与三套真实 Chrome 端到端测试
-scripts/           扩展公钥与图标生成工具、真实微云 API 冒烟脚本
+scripts/           扩展公钥与图标生成工具、真实微云 API 冒烟脚本、微云远端仓库清空脚本
 ```
