@@ -12,8 +12,25 @@ export const DEFAULT_WEIYUN_ENDPOINT = 'https://www.weiyun.com/api/v3/mcpserver'
 export const DOWNLOAD_LINK_TTL_MS = 240_000;
 export const DOWNLOAD_PREFETCH_BATCH_SIZE = 50;
 export const DEFAULT_TIMEOUT_MS = 120_000;
+export const WEIYUN_RATE_LIMIT_CLIENT_COOLDOWN_MS = 60_000;
+export const WEIYUN_LIST_CACHE_TTL_MS = 5_000;
+export const WEIYUN_LIST_PAGE_LIMIT = 100;
 
-const RETRYABLE_BUSINESS_CODES = new Set([190054, 117406, 50000]);
+const RETRYABLE_BUSINESS_CODES = new Set([117406, 50000]);
+const rateLimitCooldownUntil = new Map<string, number>();
+const sharedDirCaches = new Map<string, Map<string, DirInfo>>();
+const sharedRootPdirKeys = new Map<string, string>();
+const sharedListDirCaches = new Map<
+  string,
+  Map<string, { at: number; data: WeiyunListResult }>
+>();
+const sharedInflightLists = new Map<string, Map<string, Promise<WeiyunListResult>>>();
+
+export function getWeiyunRateLimitCooldownRemainingMs(tokenFingerprint: string): number {
+  const until = rateLimitCooldownUntil.get(tokenFingerprint) ?? 0;
+  const remaining = until - Date.now();
+  return remaining > 0 ? remaining : 0;
+}
 const SECRET_KV_RE =
   /((?:mcp_token|token|cookie|authorization)["']?\s*[:=]\s*["']?)((?:[Bb]earer\s+)?[^\s,;"'}\]&]+)/gi;
 
@@ -138,6 +155,13 @@ export function isCredentialOrQuotaError(err: unknown): boolean {
   return kind === ERROR_KINDS.credentialExpired || kind === ERROR_KINDS.quotaExhausted;
 }
 
+export function isFatalWeiyunApiError(err: unknown): boolean {
+  if (isCredentialOrQuotaError(err)) return true;
+  const kind =
+    err && typeof err === 'object' ? (err as { kind?: unknown }).kind : undefined;
+  return kind === ERROR_KINDS.rateLimited;
+}
+
 function toInt(value: unknown, fallback = 0): number {
   const n = Number(value);
   return Number.isFinite(n) ? Math.trunc(n) : fallback;
@@ -168,6 +192,14 @@ export function normalizeDirInfo(input?: DirInfoLike | null): DirInfo | null {
   return { key, parentKey, path };
 }
 
+function cloneWeiyunListResult(data: WeiyunListResult): WeiyunListResult {
+  return {
+    pdirKey: data.pdirKey,
+    dirs: data.dirs.map((d) => ({ ...d })),
+    files: data.files.map((f) => ({ ...f })),
+  };
+}
+
 export class WeiyunClient {
   readonly token: string;
   readonly endpoint: string;
@@ -181,7 +213,9 @@ export class WeiyunClient {
   private readonly externalSignal?: AbortSignal;
 
   private requestId = 0;
-  private readonly dirCache = new Map<string, DirInfo>();
+  private readonly dirCache: Map<string, DirInfo>;
+  private readonly listDirCache: Map<string, { at: number; data: WeiyunListResult }>;
+  private readonly inflightLists: Map<string, Promise<WeiyunListResult>>;
   private dirCreateChain: Promise<unknown> = Promise.resolve();
   private readonly downloadLinks = new Map<string, { url: string; cookie: string; time: number }>();
 
@@ -226,6 +260,27 @@ export class WeiyunClient {
     this.downloadWithCookieFn = opts.downloadWithCookie ?? this.fetchWithCookieViaDnr.bind(this);
     this.fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input, init));
     this.externalSignal = opts.signal;
+
+    let dirCache = sharedDirCaches.get(this.tokenFingerprint);
+    if (!dirCache) {
+      dirCache = new Map<string, DirInfo>();
+      sharedDirCaches.set(this.tokenFingerprint, dirCache);
+    }
+    this.dirCache = dirCache;
+
+    let listDirCache = sharedListDirCaches.get(this.tokenFingerprint);
+    if (!listDirCache) {
+      listDirCache = new Map<string, { at: number; data: WeiyunListResult }>();
+      sharedListDirCaches.set(this.tokenFingerprint, listDirCache);
+    }
+    this.listDirCache = listDirCache;
+
+    let inflightLists = sharedInflightLists.get(this.tokenFingerprint);
+    if (!inflightLists) {
+      inflightLists = new Map<string, Promise<WeiyunListResult>>();
+      sharedInflightLists.set(this.tokenFingerprint, inflightLists);
+    }
+    this.inflightLists = inflightLists;
   }
 
   get token_fingerprint(): string {
@@ -322,6 +377,13 @@ export class WeiyunClient {
     message: string,
     attempt: number,
   ): 'retry' {
+    if (code === 190054) {
+      rateLimitCooldownUntil.set(
+        this.tokenFingerprint,
+        Date.now() + WEIYUN_RATE_LIMIT_CLIENT_COOLDOWN_MS,
+      );
+      throw new BridgeRpcError('微云请求频率超限（190054）', ERROR_KINDS.rateLimited, 190054);
+    }
     if (code === 117401) {
       throw new BridgeRpcError(
         '微云今日调用额度已用完，任务已停止；请额度恢复后再试',
@@ -383,14 +445,26 @@ export class WeiyunClient {
     return payload as Record<string, unknown>;
   }
 
+  private throwIfRateLimitCoolingDown(): void {
+    if (getWeiyunRateLimitCooldownRemainingMs(this.tokenFingerprint) > 0) {
+      throw new BridgeRpcError(
+        '微云请求频率超限（190054），客户端冷却中',
+        ERROR_KINDS.rateLimited,
+        190054,
+      );
+    }
+  }
+
   async callTool(
     tool: string,
     args: Record<string, unknown> = {},
   ): Promise<Record<string, unknown>> {
     let lastHttpStatus: number | null = null;
     let lastErrText = '';
+    this.throwIfRateLimitCoolingDown();
 
     for (let attempt = 0; attempt < 4; attempt++) {
+      this.throwIfRateLimitCoolingDown();
       this.checkCancelled();
       const reqId = ++this.requestId;
       const { signal, cancel } = this.makeTimeoutSignal(this.timeoutMs);
@@ -541,10 +615,13 @@ export class WeiyunClient {
   }
 
   async getRootPdirKey(): Promise<string> {
+    const cached = sharedRootPdirKeys.get(this.tokenFingerprint);
+    if (cached) return cached;
     const { pdirKey } = await this.listDirPages(null, 0);
     if (!pdirKey) {
       throw new BridgeRpcError('微云根目录标识为空', ERROR_KINDS.mcpError);
     }
+    sharedRootPdirKeys.set(this.tokenFingerprint, pdirKey);
     return pdirKey;
   }
 
@@ -570,7 +647,7 @@ export class WeiyunClient {
 
     while (true) {
       this.checkCancelled();
-      const args: Record<string, unknown> = { limit: 50, offset, get_type: getType };
+      const args: Record<string, unknown> = { limit: WEIYUN_LIST_PAGE_LIMIT, offset, get_type: getType };
       if (dir && dir.path !== '') {
         args.dir_key = dir.key;
         if (dir.parentKey) args.pdir_key = dir.parentKey;
@@ -630,8 +707,85 @@ export class WeiyunClient {
     }
   }
 
-  listDir(directory?: DirInfoLike | null): Promise<WeiyunListResult> {
-    return this.listDirPages(directory ?? null, 0);
+  listDir(
+    directory?: DirInfoLike | null,
+    options?: { bypassCache?: boolean },
+  ): Promise<WeiyunListResult> {
+    const dir = normalizeDirInfo(directory ?? null);
+    const cacheKey = !dir || dir.path === '' ? '__root__' : dir.key;
+
+    const inflight = this.inflightLists.get(cacheKey);
+    if (inflight) return inflight.then((result) => cloneWeiyunListResult(result));
+
+    if (!options?.bypassCache) {
+      const cached = this.listDirCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < WEIYUN_LIST_CACHE_TTL_MS) {
+        return Promise.resolve(cloneWeiyunListResult(cached.data));
+      }
+    }
+
+    const run = this.listDirPages(dir ?? null, 0)
+      .then((result) => {
+        this.listDirCache.set(cacheKey, { at: Date.now(), data: result });
+        return result;
+      })
+      .finally(() => {
+        if (this.inflightLists.get(cacheKey) === run) {
+          this.inflightLists.delete(cacheKey);
+        }
+      });
+    this.inflightLists.set(cacheKey, run);
+    return run.then((result) => cloneWeiyunListResult(result));
+  }
+
+  private findListCacheKeyByPdirKey(parentDirKey: string): string | null {
+    if (!parentDirKey) return null;
+    const direct = this.listDirCache.get(parentDirKey);
+    if (direct) return parentDirKey;
+    for (const [key, entry] of this.listDirCache.entries()) {
+      if (entry.data.pdirKey === parentDirKey) return key;
+    }
+    return null;
+  }
+
+  private invalidateListDirCacheForPdirKey(parentDirKey: string): void {
+    const key = this.findListCacheKeyByPdirKey(parentDirKey);
+    if (key !== null) this.listDirCache.delete(key);
+  }
+
+  private recordUploadedFileInListCache(
+    parentDirKey: string,
+    info: { fileId: string; filename: string; fileSize: number },
+  ): void {
+    const key = this.findListCacheKeyByPdirKey(parentDirKey);
+    if (key === null) return;
+    const entry = this.listDirCache.get(key);
+    if (!entry) return;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const idx = entry.data.files.findIndex(
+      (f) => f.fileId === info.fileId || f.filename === info.filename,
+    );
+    const item: WeiyunFileEntryRaw =
+      idx >= 0
+        ? {
+            ...entry.data.files[idx],
+            fileId: info.fileId,
+            filename: info.filename,
+            fileSize: info.fileSize,
+            fileMtime: nowSec,
+          }
+        : {
+            fileId: info.fileId,
+            filename: info.filename,
+            fileSize: info.fileSize,
+            fileMtime: nowSec,
+            fileCtime: nowSec,
+          };
+    const nextFiles = entry.data.files.slice();
+    if (idx >= 0) nextFiles[idx] = item;
+    else nextFiles.push(item);
+    entry.data.files = nextFiles;
+    entry.at = Date.now();
   }
 
   async listDirsOnly(directory?: DirInfoLike | null): Promise<WeiyunListResult> {
@@ -684,6 +838,19 @@ export class WeiyunClient {
   }
 
   async ensureDir(path: string[] | string): Promise<DirInfo> {
+    try {
+      return await this.ensureDirInternal(path);
+    } catch (err) {
+      if (err instanceof BridgeRpcError && err.code === 31061) {
+        this.dirCache.clear();
+        this.listDirCache.clear();
+        return this.ensureDirInternal(path);
+      }
+      throw err;
+    }
+  }
+
+  private async ensureDirInternal(path: string[] | string): Promise<DirInfo> {
     const parts = WeiyunClient.splitPathSegments(path);
     const normalized = parts.join('/');
     const immediate = this.dirCache.get(normalized);
@@ -723,6 +890,7 @@ export class WeiyunClient {
         if (created.dir_name !== part || !created.dir_key) {
           throw new BridgeRpcError('云端目录的实际名称与请求不一致，已停止写入', ERROR_KINDS.mcpError);
         }
+        this.invalidateListDirCacheForPdirKey(parentKey);
         const createdPath = basePrefix ? `${basePrefix}/${part}` : part;
         current = this.cacheDir(createdPath, String(created.dir_key), parentKey);
       }
@@ -788,6 +956,7 @@ export class WeiyunClient {
     };
 
     let knownFileId = '';
+    let finalFileId = '';
     let previousMinOffset: number | null = null;
     let repeated = 0;
     const blockSize = WEIYUN_BLOCK_SIZE;
@@ -795,8 +964,12 @@ export class WeiyunClient {
     while (true) {
       this.checkCancelled();
       const pre = await this.callTool('weiyun.upload', preArgs);
-      if (pre.file_id) knownFileId = String(pre.file_id);
+      if (pre.file_id) {
+        knownFileId = String(pre.file_id);
+        finalFileId = knownFileId;
+      }
       if (pre.file_exist || Number(pre.upload_state ?? 0) === 2) {
+        finalFileId = String(pre.file_id || knownFileId || '');
         break;
       }
 
@@ -866,7 +1039,10 @@ export class WeiyunClient {
             file_data: toBase64(chunk),
           });
 
-          if (response.file_id) knownFileId = String(response.file_id);
+          if (response.file_id) {
+            knownFileId = String(response.file_id);
+            finalFileId = knownFileId;
+          }
           const state = Number(response.upload_state ?? 0);
           if (state === 2) {
             doneFlag = true;
@@ -932,6 +1108,18 @@ export class WeiyunClient {
       if (doneFlag) break;
     }
 
+    const resolvedFileId = finalFileId || knownFileId;
+    if (resolvedFileId) {
+      const result: WeiyunUploadResult = {
+        fileId: resolvedFileId,
+        filename: name,
+        fileSize,
+        renamed: false,
+      };
+      this.recordUploadedFileInListCache(parentDirKey, result);
+      return result;
+    }
+
     return this.findUploadedFile(
       { key: parentDirKey, parentKey: parentKeyForList, path: 'd' },
       knownFileId,
@@ -948,7 +1136,7 @@ export class WeiyunClient {
   ): Promise<WeiyunUploadResult> {
     for (let attempt = 0; attempt < 3; attempt++) {
       this.checkCancelled();
-      const { files } = await this.listDir(parent);
+      const { files } = await this.listDir(parent, { bypassCache: true });
       const match = fileId
         ? files.find((item) => String(item.fileId || '') === String(fileId))
         : files.find((item) => item.filename === remoteName);
@@ -1009,7 +1197,7 @@ export class WeiyunClient {
           items: batch.map((entry) => ({ file_id: entry.fid, pdir_key: entry.pk })),
         });
       } catch (err) {
-        if (isCredentialOrQuotaError(err)) throw err;
+        if (isFatalWeiyunApiError(err)) throw err;
         continue;
       }
       const entries = Array.isArray(result.items) ? result.items : null;
@@ -1181,7 +1369,7 @@ export class WeiyunClient {
         parentDirKey,
       );
     } catch (err) {
-      if (isCredentialOrQuotaError(err)) throw err;
+      if (isFatalWeiyunApiError(err)) throw err;
     }
 
     const out: Array<ReadObjectsBytesItem | undefined> = new Array(items.length);
@@ -1190,6 +1378,7 @@ export class WeiyunClient {
 
     const worker = async (): Promise<void> => {
       while (fatalError === null) {
+        if (fatalError !== null) return;
         const index = cursor++;
         if (index >= items.length) return;
         const it = items[index];
@@ -1198,7 +1387,7 @@ export class WeiyunClient {
           const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
           out[index] = { fileId: it.fileId, filename: it.filename, text };
         } catch (err) {
-          if (isCredentialOrQuotaError(err)) {
+          if (isFatalWeiyunApiError(err)) {
             fatalError = err;
             return;
           }
@@ -1255,10 +1444,30 @@ export class WeiyunClient {
     if (!normalized.length) {
       return { freed_space: 0, freed_index_cnt: 0 };
     }
-    return this.callTool('weiyun.delete', {
+    const res = await this.callTool('weiyun.delete', {
       file_list: normalized,
       delete_completely: Boolean(deleteCompletely),
     });
+
+    const removedByPdir = new Map<string, Set<string>>();
+    for (const item of normalized) {
+      let set = removedByPdir.get(item.pdir_key);
+      if (!set) {
+        set = new Set<string>();
+        removedByPdir.set(item.pdir_key, set);
+      }
+      set.add(item.file_id);
+    }
+    for (const [pdirKey, ids] of removedByPdir) {
+      const key = this.findListCacheKeyByPdirKey(pdirKey);
+      if (key === null) continue;
+      const entry = this.listDirCache.get(key);
+      if (!entry) continue;
+      entry.data.files = entry.data.files.filter((f) => !ids.has(f.fileId));
+      entry.at = Date.now();
+    }
+
+    return res;
   }
 }
 

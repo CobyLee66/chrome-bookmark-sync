@@ -89,6 +89,7 @@ export async function startMockWeiyun(options = {}) {
   };
 
   let port = 0;
+  let rateLimitFailuresRemaining = 0;
 
   function sessionKeyOf(args) {
     return `${args.filename}|${Number(args.file_size)}|${args.file_sha}`;
@@ -598,6 +599,12 @@ export async function startMockWeiyun(options = {}) {
       stats.toolCalls[toolName] = (stats.toolCalls[toolName] || 0) + 1;
       if (toolName === 'weiyun.upload') stats.uploadCalls++;
 
+      if (rateLimitFailuresRemaining > 0) {
+        rateLimitFailuresRemaining -= 1;
+        sendBusinessError(res, rpcId, { code: 190054, msg: '(190054)请求次数超限' }, true);
+        return;
+      }
+
       let inner;
       try {
         inner = await dispatchTool(toolName, toolArgs);
@@ -681,6 +688,12 @@ export async function startMockWeiyun(options = {}) {
     },
     getRecycleBinIds() {
       return recycledIds.slice();
+    },
+    injectRateLimitFailures(count) {
+      rateLimitFailuresRemaining = Math.max(0, Math.floor(Number(count) || 0));
+    },
+    getRateLimitFailuresRemaining() {
+      return rateLimitFailuresRemaining;
     },
     close() {
       return new Promise((resolve) => {

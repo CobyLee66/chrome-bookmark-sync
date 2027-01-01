@@ -1,6 +1,7 @@
 export const ERROR_KINDS = {
   credentialExpired: 'credential-expired',
   quotaExhausted: 'quota-exhausted',
+  rateLimited: 'rate-limited',
   repoMismatch: 'repo-mismatch',
   folderPermissionNeeded: 'folder-permission-needed',
   needsFolderSelection: 'needs-folder-selection',
@@ -81,6 +82,11 @@ export function formatBridgeError(err: unknown): { kind: string; message: string
       return {
         kind,
         message: '腾讯微云今日 MCP 调用额度已用完，已暂停自动同步；请额度恢复后再试，或改用本地文件夹仓库。',
+      };
+    case 'rate-limited':
+      return {
+        kind,
+        message: '腾讯微云请求频率超限（190054），已临时暂停自动同步冷却；请几分钟后手动重试，或考虑增大同步间隔。',
       };
     case 'repo-mismatch': {
       const detail = cleanErrorMessage(rawMsg, '仓库或账号标识不一致');

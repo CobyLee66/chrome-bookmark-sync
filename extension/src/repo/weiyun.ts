@@ -3,13 +3,14 @@ import { canonicalJson } from '@bookmark-sync/shared/canonical';
 import { BridgeRpcError, cleanErrorMessage, ERROR_KINDS } from '../runtime/errors';
 import { kvGet, kvSet } from '../storage/db';
 import type { DirRef, WeiyunRepoDirs, WeiyunBinding } from '../storage/settings';
-import { WeiyunClient, isCredentialOrQuotaError } from '../weiyun/weiyunClient';
+import { WeiyunClient, isFatalWeiyunApiError } from '../weiyun/weiyunClient';
 import type { DirInfo, WeiyunClientOptions } from '../weiyun/weiyunClient';
 import type { RepoDescribe, ObjectCounts, RemoteRepoBackend } from './types';
 import { filenameToHashId, idToJsonFilename } from './types';
 
 const HASH_ID_RE = /^[0-9a-f]{64}$/;
 const FORMAT_COPY_RE = /^format\(\d+\)\.json$/;
+const formatRepoIdByFileId = new Map<string, string>();
 
 export interface WeiyunFileEntry {
   fileId: string;
@@ -85,7 +86,6 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
   private repoId: string | null = null;
   private rootPdirKey: string | null = null;
   private tokenFingerprint: string | null = null;
-  private listCache = new Map<SubdirKind, WeiyunFileEntry[]>();
   private uploadedIndex: Record<string, true> | null = null;
 
   constructor(
@@ -185,12 +185,19 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
     let repoId = '';
 
     if (exact.length) {
-      const text = await downloadTextFile(this.client, exact[0], rootDir.key);
-      try {
-        repoId = parseFormatObject(text).repoId;
-      } catch (err) {
-        if (err instanceof BridgeRpcError) throw err;
-        throw new BridgeRpcError('云端 format.json 不是合法 JSON', ERROR_KINDS.mcpError);
+      const fmtFileId = String(exact[0].fileId ?? '');
+      const cachedRepoId = fmtFileId ? formatRepoIdByFileId.get(fmtFileId) : undefined;
+      if (cachedRepoId) {
+        repoId = cachedRepoId;
+      } else {
+        const text = await downloadTextFile(this.client, exact[0], rootDir.key);
+        try {
+          repoId = parseFormatObject(text).repoId;
+        } catch (err) {
+          if (err instanceof BridgeRpcError) throw err;
+          throw new BridgeRpcError('云端 format.json 不是合法 JSON', ERROR_KINDS.mcpError);
+        }
+        if (fmtFileId) formatRepoIdByFileId.set(fmtFileId, repoId);
       }
       await this.cleanupFormatCopies(files, rootDir.key);
     } else {
@@ -220,6 +227,7 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
         if (err instanceof BridgeRpcError) throw err;
         throw new BridgeRpcError('云端 format.json 不是合法 JSON', ERROR_KINDS.mcpError);
       }
+      if (exact[0].fileId) formatRepoIdByFileId.set(String(exact[0].fileId), repoId);
       await this.cleanupFormatCopies(files, rootDir.key);
     }
 
@@ -241,7 +249,6 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
     this.repoId = repoId;
     this.rootPdirKey = rootPdirKey;
     this.tokenFingerprint = this.client.tokenFingerprint;
-    this.listCache.clear();
     this.uploadedIndex = null;
     this.binding = {
       tokenFingerprint: this.tokenFingerprint,
@@ -257,24 +264,19 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
   }
 
   async listFilesOf(subdir: SubdirKind, force = false): Promise<WeiyunFileEntry[]> {
-    if (!force && this.listCache.has(subdir)) {
-      return this.listCache.get(subdir)!.map((f) => ({ ...f }));
-    }
     const ref = await this.getDirRef(subdir);
-    const res = await this.client.listDir(dirRefToDirInfo(ref));
-    const entries: WeiyunFileEntry[] = (res.files ?? [])
+    const res = await this.client.listDir(dirRefToDirInfo(ref), { bypassCache: force });
+    return (res.files ?? [])
       .filter((f) => f && f.fileId)
       .map((f) => ({
         fileId: String(f.fileId),
         filename: String(f.filename ?? ''),
         fileSize: Number(f.fileSize ?? 0),
       }));
-    this.listCache.set(subdir, entries);
-    return entries.map((f) => ({ ...f }));
   }
 
-  async listRefIds(): Promise<string[]> {
-    const files = await this.listFilesOf('refs', true);
+  async listRefIds(forceFresh = false): Promise<string[]> {
+    const files = await this.listFilesOf('refs', forceFresh);
     const out: string[] = [];
     for (const f of files) {
       const id = filenameToHashId(f.filename);
@@ -391,6 +393,7 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
     try {
       results = await this.readEntries('snapshots', [entry]);
     } catch (err) {
+      if (isFatalWeiyunApiError(err)) throw err;
       throw new Error(
         `微云快照下载失败（${name}）：${cleanErrorMessage(err instanceof Error ? err.message : String(err))}`,
       );
@@ -423,7 +426,6 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
       remoteName: filename,
     });
     await this.markUploaded([indexKey]);
-    this.listCache.delete(subdir);
   }
 
   async writeSnapshot(snapshot: Snapshot, treeHash: string): Promise<void> {
@@ -451,8 +453,7 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
     try {
       cloudFiles = (await this.client.listDir(dirRefToDirInfo(ref))).files ?? [];
     } catch (err) {
-      this.listCache.delete(subdir);
-      if (isCredentialOrQuotaError(err)) throw err;
+      if (isFatalWeiyunApiError(err)) throw err;
       return { ok: 0, failed: entries.length };
     }
 
@@ -492,11 +493,10 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
         ok += batch.length;
       } catch (err) {
         failed += batch.length;
-        if (isCredentialOrQuotaError(err)) break;
+        if (isFatalWeiyunApiError(err)) throw err;
       }
     }
 
-    this.listCache.delete(subdir);
     return { ok, failed };
   }
 

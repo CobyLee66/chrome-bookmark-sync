@@ -23,13 +23,15 @@ export class CachedRepo {
   }
 
   async ensureReady(): Promise<RepoDescribe> {
+    if (this.describe) return this.describe;
     const describe = await this.inner.ensureReady();
     this.describe = describe;
     return describe;
   }
 
-  listRefIds(): Promise<string[]> {
-    return this.inner.listRefIds();
+  listRefIds(forceFresh = false): Promise<string[]> {
+    const fn = this.inner.listRefIds as (forceFresh?: boolean) => Promise<string[]>;
+    return fn.call(this.inner, forceFresh);
   }
 
   listCommitIds(): Promise<string[]> {

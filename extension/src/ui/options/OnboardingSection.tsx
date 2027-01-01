@@ -72,7 +72,7 @@ export function OnboardingSection(props: {
     state.settings.localRepoId ?? '',
     state.settings.weiyunCloudPath,
     state.settings.weiyunBinding?.repoId ?? '',
-    state.sync.lastSyncAt ?? 0,
+    state.branch.baseCommitIds.join(','),
     state.sync.needsOnboarding ? 1 : 0,
   ].join('|');
 

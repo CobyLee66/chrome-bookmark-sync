@@ -107,8 +107,13 @@ export function PrefsSection(props: {
       return;
     }
     const interval = Number(form.pullIntervalMinutes);
-    if (!Number.isFinite(interval) || interval < 0.5 || interval > 120) {
-      setError('定期拉取间隔分钟需在 0.5 到 120 分钟之间（最小 0.5 分钟）。');
+    const minInterval = settings.backendType === 'weiyun' ? 1 : 0.5;
+    if (!Number.isFinite(interval) || interval < minInterval || interval > 120) {
+      setError(
+        settings.backendType === 'weiyun'
+          ? '微云定期拉取间隔需在 1 到 120 分钟之间（建议 3–5 分钟以上）。'
+          : '定期拉取间隔分钟需在 0.5 到 120 分钟之间（最小 0.5 分钟）。',
+      );
       return;
     }
     const threshold = Number(form.largeDeleteConfirmThreshold);
@@ -269,13 +274,13 @@ export function PrefsSection(props: {
         <Field
           label="定期拉取间隔（分钟）"
           htmlFor="prefs-pull-interval"
-          hint="本地建议 1 分钟；微云建议 3 分钟以节省 MCP 日调用额度。"
+          hint="本地建议 1 分钟；微云建议 5 分钟以减少接口请求、避免 190054 频率限制（微云定时拉取下限 2 分钟）。"
         >
           <input
             id="prefs-pull-interval"
             className="input"
             type="number"
-            min={0.5}
+            min={settings.backendType === 'weiyun' ? 1 : 0.5}
             max={120}
             step={0.5}
             value={form.pullIntervalMinutes}

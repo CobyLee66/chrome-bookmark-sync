@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MappingState, NodeMap, RootIdMap, Stamp, SyncNode, VirtualRootId } from '@bookmark-sync/shared/types';
 import type { ChromeNodeLike } from '@bookmark-sync/shared/localDiff';
 import type { Settings } from '../storage/settings';
@@ -48,6 +48,7 @@ const {
   alignAppliedOrderInChrome,
   observeLocalChrome,
   applyTreeToChrome,
+  isApplyingTreeToChrome,
 } = await import('./observer');
 const { buildObservedState } = await import('@bookmark-sync/shared/localDiff');
 const { planApply } = await import('@bookmark-sync/shared/applyPlan');
@@ -793,5 +794,64 @@ describe('applyTreeToChrome 非启用虚拟根作用域保护（移动设备书�
     expect(result.unappliedNodeIds).toEqual([]);
     expect(mock.childOrder('3')).toEqual(['c-m']);
     expect(Array.from(mock.nodes.values()).filter((n) => n.url === 'https://mob.example/')).toHaveLength(1);
+  });
+});
+
+describe('isApplyingTreeToChrome 自身回显标记', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('应用期间为 true，结束后 2.5 秒静默窗口内为 true，窗口过后为 false；异常路径也不泄漏计数', async () => {
+    const base = Date.now() + 20_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(base);
+    const tree: ExtraNode[] = [
+      makeNode('0', '', {
+        children: [
+          makeNode('1', '书签栏', { folderType: 'bookmarks-bar', children: [] }),
+          makeNode('2', '其他书签', { folderType: 'other', children: [] }),
+        ],
+      }),
+    ];
+    installMockBookmarks(tree);
+    const settings = makeSettings();
+    const st = createStampFactory('echo-client', 1);
+    const target: NodeMap = {
+      b1: {
+        id: 'b1',
+        kind: 'bookmark',
+        parentId: 'root:bar',
+        title: '回显测试',
+        orderKey: '1',
+        url: 'https://echo.example/',
+        stamps: { title: st(), parent: st(), order: st(), url: st() },
+      },
+    };
+
+    expect(isApplyingTreeToChrome()).toBe(false);
+
+    const g = globalThis as unknown as { chrome: { bookmarks: { getTree: () => Promise<unknown> } } };
+    const origGetTree = g.chrome.bookmarks.getTree;
+    let sawActiveDuringApply = false;
+    g.chrome.bookmarks.getTree = async () => {
+      if (isApplyingTreeToChrome()) sawActiveDuringApply = true;
+      return origGetTree();
+    };
+
+    await applyTreeToChrome(target, settings, 'echo-test');
+    expect(sawActiveDuringApply).toBe(true);
+    expect(isApplyingTreeToChrome()).toBe(true); // quiet window
+
+    nowSpy.mockReturnValue(base + 2_600);
+    expect(isApplyingTreeToChrome()).toBe(false);
+
+    nowSpy.mockReturnValue(base + 3_000);
+    g.chrome.bookmarks.getTree = async () => {
+      throw new Error('模拟 getTree 失败');
+    };
+    await expect(applyTreeToChrome(target, settings, 'echo-fail')).rejects.toThrow('模拟 getTree 失败');
+    expect(isApplyingTreeToChrome()).toBe(true); // quiet window after failure too
+    nowSpy.mockReturnValue(base + 6_000);
+    expect(isApplyingTreeToChrome()).toBe(false); // counter decremented in finally
   });
 });

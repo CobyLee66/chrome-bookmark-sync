@@ -52,6 +52,7 @@ import {
 } from '../storage/db';
 import type { BranchState, SyncReport } from '../storage/db';
 import { formatBridgeError } from '../runtime/errors';
+import { isFatalWeiyunApiError } from '../weiyun/weiyunClient';
 import { queryFolderPermission } from '../storage/localFolderHandle';
 import { createRepoBackend, CachedRepo } from '../repo/index';
 import { WeiyunRepoBackend } from '../repo/weiyun';
@@ -98,6 +99,7 @@ let activeTaskCount = 0;
 let inFlightSync: Promise<SyncReport> | null = null;
 let pendingSyncCount = 0;
 let lastJournalPruneAt = 0;
+let manualRateLimitUntil = 0;
 
 function enqueueExclusive<T>(fn: () => Promise<T>): Promise<T> {
   queuedTaskCount += 1;
@@ -219,12 +221,13 @@ async function persistConflictPending(
 }
 
 async function saveMetaLastReport(report: SyncReport): Promise<void> {
-  await saveMeta({ lastSyncAt: Date.now(), lastReport: report });
+  await saveMeta({ lastReport: report });
 }
 
 async function saveCleanSuccessMeta(repoId: string, report: SyncReport): Promise<void> {
   const meta = await getMeta();
   const onboardedRepoIds = Array.from(new Set([...(meta.onboardedRepoIds ?? []), repoId]));
+  manualRateLimitUntil = 0;
   await saveMeta({
     repoId,
     onboardedRepoIds,
@@ -242,7 +245,10 @@ async function handleEngineError(err: unknown, startedAt: number): Promise<SyncR
   const message = formatted.message;
   const meta = await getMeta();
   let autoPausedUntil = meta.autoPausedUntil ?? 0;
-  if (formatted.kind === 'quota-exhausted') {
+  if (formatted.kind === 'rate-limited') {
+    autoPausedUntil = Date.now() + 10 * 60 * 1000;
+    manualRateLimitUntil = Date.now() + 60 * 1000;
+  } else if (formatted.kind === 'quota-exhausted') {
     autoPausedUntil = Date.now() + 30 * 60 * 1000;
   } else if (formatted.kind === 'credential-expired') {
     autoPausedUntil = Date.now() + 24 * 3600 * 1000;
@@ -256,7 +262,6 @@ async function handleEngineError(err: unknown, startedAt: number): Promise<SyncR
   }
   const report = makeSyncReport({ ok: false, status: 'error', message }, startedAt);
   await saveMeta({
-    lastSyncAt: Date.now(),
     lastError: message,
     lastErrorKind: formatted.kind,
     autoPausedUntil,
@@ -356,8 +361,9 @@ async function ensureAncestry(
       try {
         const res = await cached.ensureCommits(slice);
         for (const [id, c] of res.commits) map.set(id, c);
-      } catch {
-        // Keep going with remaining batches; missing commits stay absent.
+      } catch (err) {
+        if (isFatalWeiyunApiError(err)) throw err;
+        // Keep going with remaining non-fatal failed batches; missing commits stay absent.
       }
     }
     for (const id of batch) {
@@ -380,7 +386,8 @@ async function readSnapshotNodes(cached: CachedRepo, commit: Commit | undefined)
   try {
     const snap = await cached.readSnapshot(commit.treeHash);
     if (snap && snap.nodes) return cloneTree(snap.nodes);
-  } catch {
+  } catch (err) {
+    if (isFatalWeiyunApiError(err)) throw err;
     // Missing snapshots fall back to empty tree for that branch.
   }
   return {};
@@ -470,7 +477,7 @@ async function loadRemoteState(
   const baseOpts = mergeOptsOf(settings);
   const mergeOpts = { ...baseOpts, reuseResolutions: baseOpts.reuseResolutions || extraKnownResolutions.length > 0 };
   const commitMap = new Map<string, Commit>();
-  const refIds = await cached.listRefIds();
+  const refIds = await cached.listRefIds(true);
 
   if (refIds.length > 0) {
     const res = await cached.ensureCommits(refIds);
@@ -660,21 +667,17 @@ export function runSync(
   trigger: string,
   opts?: { confirmLargeDelete?: boolean },
 ): Promise<SyncReport> {
-  if (trigger !== 'manual' && inFlightSync && pendingSyncCount > 0) {
+  if (inFlightSync && pendingSyncCount > 0 && !(trigger === 'manual' && opts?.confirmLargeDelete)) {
     return inFlightSync;
   }
   pendingSyncCount += 1;
   const p = enqueueExclusive(() => runSyncInternal(trigger, opts));
   inFlightSync = p;
-  void p
-    .then(
-      () => undefined,
-      () => undefined,
-    )
-    .finally(() => {
-      pendingSyncCount -= 1;
-      if (inFlightSync === p) inFlightSync = null;
-    });
+  const cleanup = () => {
+    pendingSyncCount -= 1;
+    if (inFlightSync === p) inFlightSync = null;
+  };
+  void p.then(cleanup, cleanup);
   return p;
 }
 
@@ -691,6 +694,16 @@ async function runSyncInternal(trigger: string, opts?: SyncOptions): Promise<Syn
   const meta0 = await getMeta();
   if (trigger !== 'manual') {
     if ((meta0.autoPausedUntil ?? 0) > Date.now()) {
+      if (meta0.lastErrorKind === 'rate-limited') {
+        return makeSyncReport(
+          {
+            ok: false,
+            status: 'paused',
+            message: '微云请求频率超限冷却中，自动同步已临时暂停，请稍后再试',
+          },
+          startedAt,
+        );
+      }
       return makeSyncReport(
         { ok: false, status: 'paused', message: '自动同步因额度或授权原因暂停中，请稍后再试' },
         startedAt,
@@ -702,6 +715,15 @@ async function runSyncInternal(trigger: string, opts?: SyncOptions): Promise<Syn
         startedAt,
       );
     }
+  } else if (baseSettings.backendType === 'weiyun' && Date.now() < manualRateLimitUntil) {
+    return makeSyncReport(
+      {
+        ok: false,
+        status: 'paused',
+        message: '刚触发微云频率限制，请冷却约 1 分钟后再手动重试（本次未发起网络请求）',
+      },
+      startedAt,
+    );
   }
 
   try {
@@ -913,7 +935,7 @@ async function handleOnboardingGate(
       },
       startedAt,
     );
-    await saveMeta({ repoId, lastSyncAt: Date.now(), lastReport: report });
+    await saveMeta({ repoId, lastReport: report });
     await refreshBadge();
     return report;
   }
@@ -1816,7 +1838,8 @@ async function listHistoryFromRepo(
           }
         }
       }
-    } catch {
+    } catch (err) {
+      if (isFatalWeiyunApiError(err)) throw err;
       break;
     }
   }
@@ -1824,7 +1847,10 @@ async function listHistoryFromRepo(
   if (collected.size === 0) {
     const ids = await cached.listCommitIds();
     if (ids.length > 0) {
-      const res = await cached.ensureCommits(ids.slice(0, cap)).catch(() => null);
+      const res = await cached.ensureCommits(ids.slice(0, cap)).catch((err) => {
+        if (isFatalWeiyunApiError(err)) throw err;
+        return null;
+      });
       if (res) {
         for (const [id, c] of res.commits) collected.set(id, c);
       }
@@ -1995,14 +2021,17 @@ export async function compactHistory(
   const commitMap = new Map<string, Commit>();
   for (let i = 0; i < allIds.length; i += 100) {
     const slice = allIds.slice(i, i + 100);
-    const res = await cached.ensureCommits(slice).catch(() => null);
+    const res = await cached.ensureCommits(slice).catch((err) => {
+      if (isFatalWeiyunApiError(err)) throw err;
+      return null;
+    });
     if (res) {
       for (const [id, c] of res.commits) commitMap.set(id, c);
     }
   }
   await ensureAncestry(allIds, cached, commitMap);
 
-  const refIds = await cached.listRefIds().catch(() => [] as string[]);
+  const refIds = await cached.listRefIds(true).catch(() => [] as string[]);
   const getParents = (id: string): readonly string[] | undefined => commitMap.get(id)?.parents;
   const currentTipIds = filterMaximalIds(refIds, getParents);
   const availableIds = allIds.filter((id) => commitMap.has(id));

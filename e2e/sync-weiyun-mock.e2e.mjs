@@ -311,6 +311,152 @@ async function main() {
     summary.downloadGets = mock.stats.downloadGets;
     summary.uploadCalls = mock.stats.uploadCalls;
     logStep('场景 f 通过，securityViolations=' + mock.stats.securityViolations + '，downloadGets=' + mock.stats.downloadGets);
+
+    logStep('场景 g：微云默认拉取间隔与稳态 noop 同步 MCP 请求量回归断言');
+    H.assert(bindA.view && bindA.view.settings && bindA.view.settings.pullIntervalMinutes === 5, '新绑定微云默认 pullIntervalMinutes=5');
+    H.assert(bindA.view.settings.autoPushDebounceSeconds === 30, '新绑定微云默认 autoPushDebounceSeconds=30');
+
+    const warmA = await H.syncNow(pageA);
+    const warmB = await H.syncNow(pageB);
+    H.assert(warmA && warmA.ok !== false && warmB && warmB.ok !== false, '场景 g 预热同步成功');
+
+    const listBeforeNoopA = mock.stats.toolCalls['weiyun.list'] || 0;
+    const mcpBeforeNoopA = mock.stats.mcpRequests;
+    const noopA1 = await H.syncNow(pageA);
+    const noopAListDelta = (mock.stats.toolCalls['weiyun.list'] || 0) - listBeforeNoopA;
+    const noopAMcpDelta = mock.stats.mcpRequests - mcpBeforeNoopA;
+
+    const listBeforeNoopB = mock.stats.toolCalls['weiyun.list'] || 0;
+    const mcpBeforeNoopB = mock.stats.mcpRequests;
+    const noopB1 = await H.syncNow(pageB);
+    const noopBListDelta = (mock.stats.toolCalls['weiyun.list'] || 0) - listBeforeNoopB;
+    const noopBMcpDelta = mock.stats.mcpRequests - mcpBeforeNoopB;
+
+    H.assert(noopA1.status === 'noop' && noopB1.status === 'noop', '稳态同步结果为 noop: ' + noopA1.status + '/' + noopB1.status);
+    H.assert(noopAListDelta <= 2 && noopBListDelta <= 2, `稳态 noop sync 的 weiyun.list 增量 <=2，实测 A=${noopAListDelta}, B=${noopBListDelta}`);
+    H.assert(noopAMcpDelta <= 4 && noopBMcpDelta <= 4, `稳态 noop sync 的 MCP 总请求增量 <=4，实测 A=${noopAMcpDelta}, B=${noopBMcpDelta}`);
+    summary.steadyNoop = {
+      A: { weiyunList: noopAListDelta, mcpTotal: noopAMcpDelta },
+      B: { weiyunList: noopBListDelta, mcpTotal: noopBMcpDelta },
+    };
+    logStep(`场景 g 通过：稳态 noop 实测 A(list=${noopAListDelta}, mcp=${noopAMcpDelta}) B(list=${noopBListDelta}, mcp=${noopBMcpDelta})`);
+
+    logStep('场景 h：190054 限流立即熔断停手、lastSyncAt 不变、手动/自动冷却、横幅去重与可关闭持久清除');
+    await H.sendBg(pageB, { type: 'sync.dismissError' });
+    const stBeforeLimB = await H.sendBg(pageB, { type: 'state.get' });
+    const bLastSyncBefore = stBeforeLimB.sync.lastSyncAt;
+    H.assert(typeof bLastSyncBefore === 'number' && bLastSyncBefore > 0, '限流前 B 已有上次成功同步时间');
+
+    const sumToolCalls = () => Object.values(mock.stats.toolCalls).reduce((acc, n) => acc + n, 0);
+    mock.injectRateLimitFailures(5);
+    const toolsBeforeLimB = sumToolCalls();
+    const mcpBeforeLimB = mock.stats.mcpRequests;
+
+    const rLimB = await H.sendBg(pageB, { type: 'sync.now' });
+    const toolsDeltaLimB = sumToolCalls() - toolsBeforeLimB;
+    const mcpDeltaLimB = mock.stats.mcpRequests - mcpBeforeLimB;
+    const remainingInjectedB = mock.getRateLimitFailuresRemaining();
+
+    H.assert(rLimB && rLimB.status === 'error' && rLimB.ok === false, 'B 限流返回 error: ' + JSON.stringify(rLimB));
+    H.assert(rLimB.message.includes('190054') && rLimB.message.includes('请求频率超限'), 'B 限流为友好文案: ' + rLimB.message);
+    H.assert(!rLimB.message.includes('type:business') && !rLimB.message.includes('代码='), 'B 限流文案不含原始错误包装: ' + rLimB.message);
+    H.assert(toolsDeltaLimB >= 1 && toolsDeltaLimB <= 6, `B 限流后 MCP 工具调用总增量应在 1..6，实测=${toolsDeltaLimB}`);
+    H.assert(mcpDeltaLimB === toolsDeltaLimB, `B MCP 总请求增量(${mcpDeltaLimB})与工具增量(${toolsDeltaLimB})一致`);
+    H.assert(remainingInjectedB > 0, `首次撞限流即停手，注入 5 次未耗尽（剩余=${remainingInjectedB}）`);
+
+    const stAfterLimB = await H.sendBg(pageB, { type: 'state.get' });
+    H.assert(stAfterLimB.sync.lastSyncAt === bLastSyncBefore, `限流失败不刷新 lastSyncAt：前=${bLastSyncBefore} 后=${stAfterLimB.sync.lastSyncAt}`);
+    H.assert(stAfterLimB.sync.lastErrorKind === 'rate-limited' && Boolean(stAfterLimB.sync.lastError), 'B lastErrorKind=rate-limited 且 lastError 非空');
+
+    const mcpBeforeManualRetry = mock.stats.mcpRequests;
+    const rManualRetryB = await H.sendBg(pageB, { type: 'sync.now' });
+    H.assert(rManualRetryB.status === 'paused' && rManualRetryB.ok === false, '60 秒手动熔断内手动 sync.now 返回 paused');
+    H.assert(mock.stats.mcpRequests === mcpBeforeManualRetry, '手动熔断内 0 次微云 MCP 网络请求');
+
+    const optPageB = await H.openExtPage(profB.context, profB.extensionId, 'options.html');
+    extraPages.push(optPageB);
+    await optPageB.bringToFront();
+    const optLimBanner = optPageB.locator('#overview .banner', { hasText: '190054' });
+    await optLimBanner.first().waitFor({ state: 'visible', timeout: 15000 });
+    H.assert((await optPageB.locator('.banner', { hasText: '190054' }).count()) === 1, '设置页含 190054 的横幅只有一处（topNotice 不重复）');
+    H.assert((await optLimBanner.locator('.banner-title').innerText()).includes('微云请求频率超限'), '设置页限流横幅标题正确');
+    H.assert(String(await optLimBanner.getAttribute('class')).includes('banner-warning'), '设置页限流横幅为 warning 样式');
+    const optCloseBtn = optLimBanner.locator('button.banner-close[aria-label="关闭提示"]');
+    H.assert((await optCloseBtn.count()) === 1, '设置页限流横幅有 aria-label=关闭提示 的关闭按钮');
+    await optCloseBtn.click();
+
+    await H.waitForCondition(async () => (await optPageB.locator('.banner', { hasText: '190054' }).count()) === 0, {
+      description: '设置页点击关闭后限流横幅消失',
+      timeoutMs: 10000,
+    });
+    await H.waitForCondition(async () => (await H.sendBg(pageB, { type: 'state.get' })).sync.lastError === null, {
+      description: '设置页关闭后后台 lastError 持久清空',
+      timeoutMs: 10000,
+    });
+    const stAfterDismissB = await H.sendBg(pageB, { type: 'state.get' });
+    H.assert(stAfterDismissB.sync.lastErrorKind === null, '设置页关闭后 lastErrorKind 也清空');
+    H.assert(stAfterDismissB.sync.lastSyncAt === bLastSyncBefore, '关闭横幅不改变 lastSyncAt');
+
+    const stBeforeLimA = await H.sendBg(pageA, { type: 'state.get' });
+    const aLastSyncBefore = stBeforeLimA.sync.lastSyncAt;
+    H.assert(typeof aLastSyncBefore === 'number' && aLastSyncBefore > 0, '限流前 A 已有上次成功同步时间');
+
+    mock.injectRateLimitFailures(3);
+    const toolsBeforeLimA = sumToolCalls();
+    const rLimA = await H.sendBg(pageA, { type: 'sync.now' });
+    const toolsDeltaLimA = sumToolCalls() - toolsBeforeLimA;
+    const remainingInjectedA = mock.getRateLimitFailuresRemaining();
+    H.assert(rLimA && rLimA.status === 'error' && rLimA.message.includes('190054') && !rLimA.message.includes('type:business'), 'A 限流为干净友好 error');
+    H.assert(toolsDeltaLimA >= 1 && toolsDeltaLimA <= 6, `A 限流工具请求总增量在 1..6，实测=${toolsDeltaLimA}`);
+    H.assert(remainingInjectedA > 0, `A 注入 3 次同样首次即停（剩余=${remainingInjectedA}）`);
+    mock.injectRateLimitFailures(0);
+    const stAfterLimA = await H.sendBg(pageA, { type: 'state.get' });
+    H.assert(stAfterLimA.sync.lastSyncAt === aLastSyncBefore && stAfterLimA.sync.lastErrorKind === 'rate-limited', 'A 限流不刷新 lastSyncAt 且 kind=rate-limited');
+
+    const popupA = await H.openExtPage(profA.context, profA.extensionId, 'popup.html');
+    extraPages.push(popupA);
+    await popupA.bringToFront();
+    await popupA.locator('.popup-stat-label', { hasText: '上次成功同步' }).first().waitFor({ state: 'visible', timeout: 15000 });
+    H.assert((await popupA.locator('.popup-stat-label', { hasText: '上次成功同步' }).count()) === 1, '弹窗统计卡标签为「上次成功同步」');
+    const popLimBanner = popupA.locator('.banner', { hasText: '190054' });
+    await popLimBanner.first().waitFor({ state: 'visible', timeout: 15000 });
+    H.assert((await popupA.locator('.banner', { hasText: '190054' }).count()) === 1, '弹窗含 190054 的横幅只有一处（底部不重复 notice）');
+    H.assert((await popupA.locator('.banner-title', { hasText: '最近同步异常' }).count()) === 1, '弹窗「最近同步异常」横幅只有一处');
+    H.assert(String(await popLimBanner.textContent()).includes('不影响上次成功同步时间'), '弹窗限流横幅含失败时间说明小字');
+    const popCloseBtn = popLimBanner.locator('button.banner-close[aria-label="关闭提示"]');
+    H.assert((await popCloseBtn.count()) === 1 && (await popCloseBtn.textContent()).trim() === '×', '弹窗关闭按钮存在且文本为 ×');
+    await popCloseBtn.click();
+    await H.waitForCondition(async () => (await popupA.locator('.banner', { hasText: '190054' }).count()) === 0, {
+      description: '弹窗点击关闭后限流横幅立即消失',
+      timeoutMs: 10000,
+    });
+    await H.waitForCondition(async () => (await H.sendBg(pageA, { type: 'state.get' })).sync.lastError === null, {
+      description: '弹窗关闭后后台 lastError 持久清空',
+      timeoutMs: 10000,
+    });
+
+    await optPageB.bringToFront();
+    await H.sleep(5600);
+    H.assert((await optPageB.locator('.banner', { hasText: '190054' }).count()) === 0, '覆盖 5 秒轮询后设置页限流横幅未重新出现');
+    H.assert((await popupA.locator('.banner', { hasText: '190054' }).count()) === 0, '弹窗限流横幅未重新出现');
+
+    await popupA.bringToFront();
+    await H.sleep(4600);
+    H.assert((await popupA.locator('.banner', { hasText: '190054' }).count()) === 0, '覆盖 4 秒轮询后弹窗限流横幅未重新出现');
+    H.assert((await optPageB.locator('.banner', { hasText: '190054' }).count()) === 0, '设置页限流横幅仍未重新出现');
+
+    const finalStA = await H.sendBg(pageA, { type: 'state.get' });
+    const finalStB = await H.sendBg(pageB, { type: 'state.get' });
+    H.assert(finalStA.sync.lastError === null && finalStB.sync.lastError === null, '最终 A/B 持久 lastError 均为 null');
+    H.assert(finalStA.sync.lastSyncAt === aLastSyncBefore && finalStB.sync.lastSyncAt === bLastSyncBefore, '全流程 lastSyncAt 保持上次成功同步时间不变');
+
+    summary.rateLimit = {
+      B: { toolDelta: toolsDeltaLimB, mcpDelta: mcpDeltaLimB, remainingInjected: remainingInjectedB },
+      A: { toolDelta: toolsDeltaLimA, remainingInjected: remainingInjectedA },
+      lastSyncPreserved: true,
+      bannersClosedAndPersisted: true,
+    };
+    logStep('场景 h 通过：限流停手、冷却 0 请求、lastSyncAt 不变、横幅关闭持久清除且不复活');
   } catch (err) {
     exitCode = 1;
     console.error('\n================ WEIYUN MOCK E2E FAILED ================');

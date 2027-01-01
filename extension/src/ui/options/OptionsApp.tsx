@@ -113,10 +113,13 @@ export function OptionsApp() {
     };
   }, [refreshState, scrollToHash, flashSection]);
 
+  const baseCommitKey = state?.branch.baseCommitIds.join(',') ?? '';
+
   useEffect(() => {
     void loadHistory();
   }, [
-    state?.sync.lastSyncAt,
+    baseCommitKey,
+    state?.sync.lastReport?.commitId,
     state?.settings.backendType,
     state?.settings.localRepoId,
     state?.settings.weiyunBinding?.repoId,
@@ -146,9 +149,13 @@ export function OptionsApp() {
           ? { type: 'sync.now', confirmLargeDelete: true }
           : { type: 'sync.now' },
       );
-      setTopNotice(noticeFromReport(report, confirmLargeDelete ? '确认删除后同步' : '立即同步'));
+      if (report.status === 'error') {
+        setTopNotice(null);
+      } else {
+        setTopNotice(noticeFromReport(report, confirmLargeDelete ? '确认删除后同步' : '立即同步'));
+      }
       await refreshState();
-      if (report.status !== 'needs-confirm') {
+      if (report.status === 'pushed' || report.status === 'pulled' || report.status === 'ok') {
         void loadHistory();
       }
     } catch (e) {
@@ -195,7 +202,7 @@ export function OptionsApp() {
             <span className="text-xs text-secondary">
               {syncing
                 ? '正在同步…'
-                : `上次同步：${formatTime(state?.sync.lastSyncAt ?? null)}`}
+                : `上次成功同步：${formatTime(state?.sync.lastSyncAt ?? null)}`}
             </span>
             <button
               type="button"

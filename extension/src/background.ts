@@ -11,6 +11,7 @@ import { addJournalEvents, getBackup, kvSet, listBackups, saveMeta } from './sto
 import { BridgeRpcError, formatBridgeError } from './runtime/errors';
 import { sha256Hex } from '@bookmark-sync/shared/canonical';
 import { WeiyunClient } from './weiyun/weiyunClient';
+import { isApplyingTreeToChrome } from './sync/observer';
 import { LocalFileRepoBackend } from './repo/localFile';
 import { WeiyunRepoBackend } from './repo/weiyun';
 import type { UiRequest, UiResultMap, UiResponse } from './protocol';
@@ -36,10 +37,21 @@ import {
 const ALARM_NAME = 'bookmark-sync-pull';
 const CONFLICTS_URL_PATH = 'conflicts.html';
 
+export function computeAutoSyncJitterMs(): number {
+  return Math.floor(Math.random() * 8000);
+}
+
+function sleepJitter(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function refreshAlarms(): Promise<void> {
   try {
     const settings = await loadSettings(false);
-    const period = Math.max(0.5, Number(settings.pullIntervalMinutes) || 1);
+    const period =
+      settings.backendType === 'weiyun'
+        ? Math.max(2, Number(settings.pullIntervalMinutes) || 5)
+        : Math.max(0.5, Number(settings.pullIntervalMinutes) || 1);
     const existing = await Promise.resolve(chrome.alarms.get(ALARM_NAME));
     const currentPeriod = existing && typeof existing.periodInMinutes === 'number' ? existing.periodInMinutes: 0;
     if (!existing || currentPeriod !== period) {
@@ -75,7 +87,7 @@ function scheduleLocalDebounce(): void {
   void loadSettings(false)
     .then((settings) => {
       const seconds = Math.max(1, Number(settings.autoPushDebounceSeconds) || 5);
-      const delayMs = Math.min(seconds * 1000, 20000);
+      const delayMs = Math.min(seconds * 1000, 600000);
       if (debounceTimer !== null) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
@@ -110,7 +122,7 @@ function recordBookmarkHint(hint: EventHint): void {
       void flushHints();
     }, 200);
   }
-  if (!importing) scheduleLocalDebounce();
+  if (!importing && !isApplyingTreeToChrome()) scheduleLocalDebounce();
 }
 
 chrome.bookmarks.onCreated.addListener((id) => {
@@ -149,7 +161,11 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (!alarm || alarm.name !== ALARM_NAME) return;
   void (async () => {
     const settings = await loadSettings(false);
-    if (settings.autoSync) await runSync('alarm');
+    if (!settings.autoSync) return;
+    const jitterMs = computeAutoSyncJitterMs();
+    if (jitterMs > 0) await sleepJitter(jitterMs);
+    const latest = await loadSettings(false);
+    if (latest.autoSync) await runSync('alarm');
   })().catch(() => undefined);
 });
 
@@ -173,7 +189,10 @@ chrome.runtime.onInstalled.addListener(() => {
     await loadSettings(true);
     await refreshAlarms();
     await refreshBadge();
-    if (!isSyncRunning()) await runSync('startup');
+    if (!isSyncRunning()) {
+      await sleepJitter(computeAutoSyncJitterMs());
+      if (!isSyncRunning()) await runSync('startup');
+    }
   })().catch(() => undefined);
 });
 
@@ -181,7 +200,10 @@ chrome.runtime.onStartup.addListener(() => {
   void (async () => {
     await refreshAlarms();
     await refreshBadge();
-    if (!isSyncRunning()) await runSync('startup');
+    if (!isSyncRunning()) {
+      await sleepJitter(computeAutoSyncJitterMs());
+      if (!isSyncRunning()) await runSync('startup');
+    }
   })().catch(() => undefined);
 });
 
@@ -277,7 +299,7 @@ async function handleUiRequest(msg: UiRequest): Promise<UiResultMap[UiRequest['t
         weiyunCloudPath: msg.cloudPath,
         weiyunEndpoint: msg.endpoint ?? settings.weiyunEndpoint,
         weiyunBinding: binding,
-        pullIntervalMinutes: wasWeiyun ? settings.pullIntervalMinutes : 3,
+        pullIntervalMinutes: wasWeiyun ? settings.pullIntervalMinutes : 5,
         autoPushDebounceSeconds: wasWeiyun ? settings.autoPushDebounceSeconds : 30,
       });
       await saveMeta({ autoPausedUntil: 0, lastError: null, lastErrorKind: null });
@@ -295,6 +317,9 @@ async function handleUiRequest(msg: UiRequest): Promise<UiResultMap[UiRequest['t
         'sync.now',
         await runSync('manual', { confirmLargeDelete: msg.confirmLargeDelete }),
       );
+    case 'sync.dismissError':
+      await saveMeta({ lastError: null, lastErrorKind: null });
+      return respond('sync.dismissError', { ok: true });
     case 'conflicts.get':
       return respond('conflicts.get', await getConflictPageData());
     case 'conflicts.resolve':

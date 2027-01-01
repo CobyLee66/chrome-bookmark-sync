@@ -893,7 +893,28 @@ export async function alignAppliedOrderInChrome(
   }
 }
 
+let applyToChromeActive = 0;
+let applyToChromeQuietUntil = 0;
+
+export function isApplyingTreeToChrome(): boolean {
+  return applyToChromeActive > 0 || Date.now() < applyToChromeQuietUntil;
+}
+
 export async function applyTreeToChrome(
+  target: NodeMap,
+  settings: Settings,
+  reason: string,
+): Promise<ApplyToChromeResult> {
+  applyToChromeActive += 1;
+  try {
+    return await applyTreeToChromeInner(target, settings, reason);
+  } finally {
+    applyToChromeActive -= 1;
+    applyToChromeQuietUntil = Date.now() + 2500;
+  }
+}
+
+async function applyTreeToChromeInner(
   target: NodeMap,
   settings: Settings,
   reason: string,

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { sendUi } from '../../protocol';
 import type { ViewState } from '../../protocol';
 import { Badge, Banner, Spinner } from '../components';
 import { formatTime, getActiveRepoId, isLocalFolderSelectionMissing, openExtensionPage } from '../utils';
@@ -10,6 +11,7 @@ export function OverviewSection(props: {
 }) {
   const { state, onRefreshState, onNavigate } = props;
   const [refreshing, setRefreshing] = useState(false);
+  const [dismissingError, setDismissingError] = useState(false);
   const isLocalBackend = state.settings.backendType === 'local-file';
   const localFolderMissing = isLocalFolderSelectionMissing(
     state.settings.backendType,
@@ -27,6 +29,19 @@ export function OverviewSection(props: {
       await onRefreshState();
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  const handleDismissError = async () => {
+    if (dismissingError) return;
+    setDismissingError(true);
+    try {
+      await sendUi({ type: 'sync.dismissError' });
+      await onRefreshState();
+    } catch {
+      // Next state refresh will reconcile the banner if dismiss failed.
+    } finally {
+      setDismissingError(false);
     }
   };
 
@@ -126,8 +141,20 @@ export function OverviewSection(props: {
 
         {state.sync.lastError ? (
           <Banner
-            tone={state.sync.lastErrorKind === 'credential-expired' ? 'warning' : 'danger'}
-            title={state.sync.lastErrorKind === 'credential-expired' ? '微云凭证已失效' : '最近同步失败'}
+            tone={
+              state.sync.lastErrorKind === 'credential-expired' ||
+              state.sync.lastErrorKind === 'rate-limited'
+                ? 'warning'
+                : 'danger'
+            }
+            title={
+              state.sync.lastErrorKind === 'credential-expired'
+                ? '微云凭证已失效'
+                : state.sync.lastErrorKind === 'rate-limited'
+                  ? '微云请求频率超限（已临时暂停自动同步）'
+                  : '最近同步失败'
+            }
+            onClose={() => void handleDismissError()}
             actions={
               state.sync.lastErrorKind === 'credential-expired' ? (
                 <button
@@ -181,7 +208,7 @@ export function OverviewSection(props: {
         ) : null}
 
         <div className="text-xs text-secondary" title={activeRepoId ?? undefined}>
-          最近同步时间：{formatTime(state.sync.lastSyncAt)}
+          上次成功同步：{formatTime(state.sync.lastSyncAt)}
           {activeRepoId
             ? ` · 当前仓库 ID（${state.settings.backendType === 'weiyun' ? '微云' : '本地'}）：${activeRepoId.slice(0, 8)}`
             : ''}

@@ -143,6 +143,7 @@ export type UiRequest =
   | { type: 'repo.bindLocal'; repoDir?: string }
   | { type: 'repo.bindWeiyun'; token: string; cloudPath: string; endpoint?: string; rebind?: boolean }
   | { type: 'sync.now'; confirmLargeDelete?: boolean }
+  | { type: 'sync.dismissError' }
   | { type: 'conflicts.get' }
   | { type: 'conflicts.resolve'; decisions: Record<string, ConflictDecision> }
   | { type: 'onboarding.preview' }
@@ -167,6 +168,7 @@ export interface UiResultMap {
   'repo.bindLocal': { repoId: string; created: boolean; view: ViewState };
   'repo.bindWeiyun': { repoId: string; tokenFingerprint: string; rootPdirKey: string; view: ViewState };
   'sync.now': SyncReport;
+  'sync.dismissError': { ok: true };
   'conflicts.get': ConflictPageData;
   'conflicts.resolve': SyncReport;
   'onboarding.preview': OnboardingPreview;

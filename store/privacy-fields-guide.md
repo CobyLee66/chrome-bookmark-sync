@@ -20,7 +20,7 @@
 |---|---|---|
 | `bookmarks` | `perm-bookmarks.txt` | 通过 `chrome.bookmarks` 读取标题/URL/层级/顺序，把合并结果写回 Chrome（创建、更新、移动、删除），实现跨 Profile 同步；不发给开发者。 |
 | `storage` | `perm-storage.txt` | 在 `chrome.storage.local` 保存设置与用户填写的微云 API Key，在 IndexedDB 保存基线/缓存/自动备份；**明确说明从不使用 `chrome.storage.sync`**，避免 Key 漫游到其它账号。 |
-| `alarms` | `perm-alarms.txt` | 按用户设置的间隔（默认本地 1 分钟 / 微云 3 分钟）做后台定期拉取，即使用户没打开弹窗也能同步；只做同步不做统计追踪。 |
+| `alarms` | `perm-alarms.txt` | 按用户设置的间隔（默认本地 1 分钟 / 微云 5 分钟）做后台定期拉取，即使用户没打开弹窗也能同步；只做同步不做统计追踪。 |
 | `notifications` | `perm-notifications.txt` | 三方合并出现未解决冲突（或鉴权/额度暂停）时弹一次桌面通知配合角标提醒用户；通知内容不含书签 URL 和个人数据。 |
 | `declarativeNetRequest` | `perm-declarativeNetRequest.txt` | **重点审核项**，理由写得非常具体：微云接口返回临时下载 URL + 临时 Cookie，而 `fetch` 不能直接设置 Cookie 请求头；只在本次下载用临时 session 规则对该**精确 URL**（`^URL$` 正则）改 `Cookie` 头，`fetch` 用 `credentials:'omit'`，`finally` 立即删除规则；不拦截、不重定向、不读网页内容、不是广告过滤。 |
 | `identity` | `perm-identity.txt` | 仅调 `getProfileUserInfo({accountStatus:'ANY'})` 和 `onSignInChanged` 获取当前 Profile 邮箱作默认显示名；**明确声明绝不调用 `getAuthToken` / `launchWebAuthFlow`**，不申请 OAuth token。 |

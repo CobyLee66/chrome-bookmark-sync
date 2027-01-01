@@ -73,7 +73,18 @@ export function PopupApp() {
       return;
     }
     setConfirmReport(null);
+    if (report.status === 'error') {
+      setNotice(null);
+      return;
+    }
     setNotice({ tone: reportTone(report.status), text: report.message || '同步完成' });
+  };
+
+  const dismissSyncError = () => {
+    setState((prev) =>
+      prev ? { ...prev, sync: { ...prev.sync, lastError: null, lastErrorKind: null } } : prev,
+    );
+    void sendUi({ type: 'sync.dismissError' }).catch(() => {});
   };
 
   const runSync = async (confirmLargeDelete: boolean) => {
@@ -250,7 +261,7 @@ export function PopupApp() {
                 <span className="popup-stat-value">{state.branch.localBranchDiffItems}</span>
               </div>
               <div className="popup-stat">
-                <span className="popup-stat-label">上次同步</span>
+                <span className="popup-stat-label">上次成功同步</span>
                 <span className="popup-stat-value text-xs" title={formatTime(state.sync.lastSyncAt)}>
                   {formatTime(state.sync.lastSyncAt)}
                 </span>
@@ -269,12 +280,14 @@ export function PopupApp() {
         <Banner
           tone={
             state.sync.lastErrorKind === 'credential-expired' ||
+            state.sync.lastErrorKind === 'rate-limited' ||
             state.sync.lastErrorKind === 'folder-permission-needed' ||
             lastErrorMentionsFolderPermission
               ? 'warning'
               : 'danger'
           }
           title="最近同步异常"
+          onClose={dismissSyncError}
           actions={
             state.sync.lastErrorKind === 'credential-expired' ? (
               <button
@@ -288,6 +301,11 @@ export function PopupApp() {
           }
         >
           <div>{state.sync.lastError}</div>
+          <div style={{ marginTop: 4, fontSize: 12, opacity: 0.85 }}>
+            {state.sync.lastReport
+              ? `本次失败时间：${formatTime(state.sync.lastReport.finishedAt ?? null)} · 不影响上次成功同步时间`
+              : '本次同步未成功，未改动上次成功同步时间'}
+          </div>
         </Banner>
       ) : null}
 

@@ -130,7 +130,7 @@ export async function loadSettings(force = false): Promise<Settings> {
     profileLabelCustom: typeof saved.profileLabelCustom === 'boolean' ? saved.profileLabelCustom : false,
   };
   if (merged.backendType === 'weiyun' && !saved.pullIntervalMinutes) {
-    merged.pullIntervalMinutes = 3;
+    merged.pullIntervalMinutes = 5;
   }
   const now = Date.now();
   let changed = !saved.clientId || saved.profileLabelCustom === undefined;
