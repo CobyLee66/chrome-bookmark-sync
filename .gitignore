@@ -1,0 +1,25 @@
+node_modules/
+dist/
+keys/
+
+# 私钥、证书与本地环境变量绝不入库
+*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+!.env.example
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.data/
+.tmp/
+.tmp-e2e/
+.tmp-*/
+*.log
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/

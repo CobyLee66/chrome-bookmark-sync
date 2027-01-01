@@ -1,0 +1,216 @@
+# ChromeBookmarkSync — 多账号书签同步（本地文件夹 / 腾讯微云）
+
+一个 Manifest V3 Chrome 扩展，用于在多个 Google 账号之间同步 Chrome 书签。支持两类同步仓库：
+
+- **本地文件夹仓库**：扩展通过浏览器原生 File System Access API 直接读写你选择的本地目录（例如 `D:\BookmarkSync`）。适合同一台电脑上的多个 Chrome 配置文件互相同步，完全离线、不依赖任何外部程序或网络服务。
+- **腾讯微云仓库**：扩展直接调用腾讯微云官方 MCP Server（`https://www.weiyun.com/api/v3/mcpserver`），支持跨电脑、跨设备同步。
+
+**纯扩展实现，零外部组件**：不需要安装本地桥接器（Native Messaging Host），不需要 `.exe`、Python 环境、注册表项或后台服务。加载解压扩展即可使用。
+
+版本管理参照 Git 的思想：书签快照保存为按内容哈希寻址的不可变对象，同步时做**共同基线三方合并（3-way merge）**。并发冲突由用户在冲突页处理，解决结果写回共享仓库后，其它账号同步时直接继承，不必重复处理同一个冲突。
+
+---
+
+## 1. 使用前提：多个 Chrome 配置文件（多账号隔离）
+
+Chrome 的书签 API（`chrome.bookmarks`）只能访问扩展所在 **Chrome 配置文件（Profile）** 的书签。在网页右上角切换 Google 网页登录态，并不会切换 Chrome 书签的所属账号。
+
+因此同步多个 Google 账号的标准方式是：
+
+1. 为每个 Google 账号建立独立的 Chrome 配置文件（个人资料），并在各自配置文件中登录相应的 Google 账号。
+2. 在每个配置文件中加载本扩展（加载同一个 `extension/dist` 目录）。
+3. 让所有配置文件连接**同一个仓库**（指向同一个本地文件夹，或微云上的同一个云端目录）。
+
+扩展不需要你的 Google 密码或 Cookie，也不会向 Google 接口请求 OAuth 令牌（只通过 `chrome.identity.getProfileUserInfo` 读取当前配置文件的登录账号邮箱用于命名）。
+
+---
+
+## 2. 构建与安装（纯解压扩展，无需装桥接器）
+
+### 2.1 环境要求
+- Windows 10 / 11（已在 Windows + Google Chrome 159 实测；其它桌面 Chromium 内核浏览器原理相同，但本仓库的本地路径与自动化以 Windows 为主）
+- Node.js（建议 22+，开发环境为 Node 26 / npm 11）
+
+### 2.2 构建步骤
+在项目根目录执行：
+
+```bash
+npm install
+npm run build
+```
+
+构建产物位于 `extension/dist`。
+
+### 2.3 在每个 Chrome 配置文件中加载
+1. 打开对应 Google 账号的 Chrome 配置文件窗口，地址栏访问 `chrome://extensions`。
+2. 开启右上角 **开发者模式**。
+3. 点击左上角 **加载已解压的扩展程序**，选择 `<项目路径>\extension\dist`。
+4. 在每个需要同步的 Chrome 配置文件中重复此步骤。
+
+> 关于固定扩展 ID：`extension/public/manifest.json` 中的 `"key"` 字段是一个** RSA 公开公钥**（不是私钥），作用是让所有以解压方式加载本目录的 Chrome 配置文件获得相同的扩展 ID。私钥保存在本地被 `.gitignore` 忽略的 `keys/` 目录中，永远不会上传仓库，日常加载扩展也不需要私钥。如需在本地重新生成一套新密钥可运行 `npm run keys:init`（除非加 `--force`，否则不会覆盖 manifest 中已有的公钥）。
+
+---
+
+## 3. 配置同步仓库
+
+打开扩展的设置页（点击工具栏图标 →「设置与历史」，或在扩展详情中点「扩展程序选项」）。
+
+### 3.1 本地文件夹模式（推荐同机多账号）
+1. 在第一个配置文件的设置页「本地文件夹仓库」区域，点击 **选择本地仓库文件夹**。
+2. 在系统目录选择框中选中或新建一个用于存放同步仓库的普通文件夹（例如 `D:\BookmarkSync`），点击「选择文件夹」。
+3. Chrome 顶部可能再弹出一次“允许此扩展修改文件”权限确认气泡，点击 **允许**。扩展会在该目录下初始化 `format.json` 和 `commits/`、`snapshots/`、`refs/` 子目录，并自动同步。
+4. 在其它 Chrome 配置文件中也打开设置页，点击选择本地文件夹，选中**同一个本地目录**并授权：
+   - 本地书签为空的配置文件会直接拉取远端书签；
+   - 本地已有书签的配置文件首次加入非空仓库时，会进入「首次接入向导」，由你选择以哪边为主或智能合并。
+
+**授权说明**：浏览器会把目录句柄和读写权限保存在当前 Chrome 配置文件中。如果以后浏览器重启后权限状态变为待授权，扩展会在弹窗和设置页显示醒目的 **授权文件夹访问** 按钮，点击一次即可恢复读写，不需要装任何外部工具。
+
+> 文件夹选择限制：Chrome 的安全策略禁止扩展选择系统敏感目录（例如 `%LOCALAPPDATA%\Temp` 等包含系统文件的目录）作为文件系统读写目录，会提示“无法打开此文件夹”。请使用普通目录（如 `D:\BookmarkSync`、`C:\BookmarkSyncRepo` 或某个普通子文件夹）。
+
+### 3.2 腾讯微云模式（跨电脑/跨设备）
+1. 在设置页点击「打开微云官方授权页」，或在浏览器打开：
+   `https://www.weiyun.com/act/openclaw`
+2. 使用 QQ 或微信登录微云官方页面，复制页面提供的 **API Key**。
+3. 在扩展设置页的「腾讯微云仓库」区域粘贴 API Key，云端目录保持默认 `BookmarkSync`（或自定义普通路径如 `我的同步/书签`），点击「绑定并启用微云仓库」。
+4. 在其它电脑或其它账号的 Chrome 配置文件中做同样操作，使用**同一个微云账号的 API Key 和同一个云端目录**。
+
+微云仓库固定连接官方 MCP 服务地址，界面上不提供自定义端点设置。API Key 仅保存在当前 Chrome 配置文件的 `chrome.storage.local` 中（不会通过 `chrome.storage.sync` 同步到其它账号），因此每个 Chrome 配置文件需要各粘贴一次。
+
+**防串号保护**：扩展会记录绑定的微云根目录标识（`pdir_key`）与 Token 的 SHA-256 指纹。若误换了另一个微云账号的 API Key 而目录未变，会拒绝写入并提示账号绑定不一致，除非你明确确认重新绑定。
+
+---
+
+## 4. 账号名称（`profileLabel`）自动获取
+
+- 扩展权限中包含 `identity` 与 `identity.email`，会通过 `chrome.identity.getProfileUserInfo({ accountStatus: 'ANY' })` 读取当前 Chrome 配置文件主账号的**邮箱地址**。
+- 默认情况下（`profileLabelCustom: false`），设置中的本机显示名称会自动填入该邮箱，并随着 `chrome.identity.onSignInChanged` 变化自动更新。历史记录中的提交作者和冲突页的标签会显示这个名称，方便你一眼看出是哪一端做的修改。
+- Chrome 的公开 API 只返回邮箱地址，不提供账号的中文昵称，所以默认使用邮箱（它本身在多个 Google 账号之间最不容易重名）。
+- 你可以随时在「同步与合并偏好」中手动修改并保存名称——一旦手动保存（`profileLabelCustom` 变为 `true`），扩展不会再自动改动它。旁边也提供了「自动获取 Chrome 登录账号」按钮，点击可重新读取当前 Chrome 登录账号。
+- 如果 Chrome 配置文件没有登录 Google 账号（或浏览器未返回邮箱），会先填入形如 `本机·XXXX` 的可编辑回退名称，登录账号后再自动替换为邮箱。
+
+---
+
+## 5. 同步策略与冲突规则
+
+仓库的目录布局在本地文件夹和微云目录中完全一致：
+
+```text
+<仓库目录>/
+  format.json                 # {"magic":"bookmark-sync-repo","version":1,"repoId":"...","createdAt":...}
+  commits/<commitId>.json     # 不可变提交：parents、treeHash、作者、时间、变更统计、resolutions
+  snapshots/<treeHash>.json   # 不可变快照：完整规范化书签树（含内部 nodeId 与逐字段 Stamp）
+  refs/<commitId>.json        # 轻量 tip 标记文件，便于快速定位当前分支头
+```
+
+### 5.1 三条核心合并规则
+每次同步以三方合并计算差异：共同基线 `base`、本地当前 `ours`、远端最新 `theirs`。
+
+1. **单侧变更直接生效（包括删除）**
+   - 举例：某书签在账号 A 仍是基线旧版本（A 没动过），在账号 B 刚刚被删除。同步 A 时属于 B 的单侧删除变更，**A 会自动删除该书签**，不弹冲突。
+   - 单方新增、单方改标题或 URL、单方移动目录同理直接生效。
+2. **双方都改且结果不同 → 默认人工处理（`manual`）**
+   - 标题冲突、URL 冲突、并发移动到不同目录、修改与删除冲突等会进入待解决状态：扩展图标出现红色数字角标并发送一次系统通知。
+   - 冲突页提供三方对比（基线 / 本机 / 远端）、字段差异高亮、逐项选择本机或远端、确认删除、自定义编辑标题/URL/目录、批量选边或按时间推荐，以及被删文件夹引起的子项分组处理。
+   - 提交解决方案后，结果作为带 `resolutions` 的新合并提交写入仓库。
+3. **其它账号不重复解决**
+   - 已解决的合并提交成为新的 tip。其它账号本地相对各自基线未改该项目，下次同步会直接把已解决版本作为远端单侧更新拉取。冲突双方与第三方账号再同步都不会重复弹同一冲突。
+   - 长期离线的客户端若期间也改过同一字段，旧冲突指纹命中已有 `resolutions` 记忆时默认自动复用解决决定。
+
+### 5.2 可配置策略
+- `conflictPolicy`：
+  - `manual`（默认）：并发分歧人工确认。
+  - `newest-wins`：并发分歧也直接按字段 Stamp 时间选较新一方，自动选边结果同样写入 `resolutions` 供所有账号继承。
+- `strictNodeConflict`：默认关闭（A 改标题、B 改 URL 这类非重叠字段自动合并）；开启后同一节点双方都有任意字段修改就视为冲突。
+- `dedupeConcurrentUrl`：同目录并发新增相同 URL 默认去重合并。
+- `largeDeleteConfirmThreshold`：默认 50。单次同步需从本机删除超过该数量的节点时必须人工确认（自动同步也会暂停等待确认）。
+
+### 5.3 无服务器条件下的 Git 式并发安全
+微云没有服务端条件写入（CAS）接口，本扩展通过以下设计保证多人/多配置并发不丢数据：
+- 所有快照、提交和 ref 文件按内容哈希命名，**从不覆盖不同内容**；
+- 写入顺序严格为快照 → 提交 → ref，写入前预上传计算 SHA-1/MD5 和分块哈希，上传后按 `file_id` 回读目录复核大小；
+- 并发推送产生的多个 tip（分叉头）会在下一次同步时按共同祖先做三方合并并写回一个多父 merge commit，主干快速收敛为单 tip；
+- 冲突解决信息以 `resolvedAt` 与冲突指纹匹配，同一冲突不会被二次询问。
+
+---
+
+## 6. 首次接入、备份、历史与整理
+
+- **首次接入向导**：本地已有书签首次加入非空仓库时触发，可选：
+  - `remote-wins`：以远端为主拉取，本机未被同步管理的额外书签保留并合并上传；
+  - `local-wins`：以本机为准生成新提交（父链包含当前远端 tip，不改写历史）；
+  - `smart-merge`：按唯一规范化 URL 智能对齐两边书签并保留未匹配项，分歧进冲突页。
+- **自动备份**：每次扩展向 Chrome 写入合并结果之前，都会先自动备份本机当前快照（保留最近 20 份）。可随时下载 Chrome 原生可导入的 HTML 或完整 JSON 备份并恢复。
+- **提交历史与回滚**：历史页查看每个 commit 的时间、作者标签、增/改/移/删统计与差异明细。「回滚到此版本」会创建一个新提交恢复旧状态，不会篡改历史。
+- **历史整理**：手动触发的清理会把过期的老 commit 和不再引用的快照做安全归档——本地移入 `_archive/` 目录，微云通过 `delete_completely=false` **移入微云回收站**，绝不物理删除。
+
+---
+
+## 7. 权限与隐私说明
+
+### 扩展声明的权限
+`bookmarks`（读写当前配置文件书签）、`storage`（设置与本地 IndexedDB 缓存）、`alarms`（定时后台同步）、`notifications`（冲突通知）、`declarativeNetRequest`（见下）、`identity` 与 `identity.email`（读取当前 Chrome 主账号邮箱作默认名称）。
+
+`host_permissions` 包含 `https://*/*` 和本机回环 `http://127.0.0.1/*`、`http://localhost/*`：
+- 微云 MCP 请求直接从扩展发起，需要访问 `https://www.weiyun.com`；
+- 微云返回的临时下载直链位于动态 CDN 域名上，扩展使用 `declarativeNetRequest` 的 `modifyHeaders` 规则给**当前这一次下载的精确 URL**（完整 URL 正则匹配）注入接口返回的临时 `Cookie` 请求头。规则仅在下载期间存在，并在 `finally` 中立即删除，不会作用于其它任何网页或请求。
+- 扩展**没有任何内容脚本（content scripts）**，不会读取你浏览的任何网页正文。
+
+### Token 与隐私保护
+- 微云 API Key 只存于本机 `chrome.storage.local`，只通过 `WyHeader` 请求头发给微云 MCP 服务器；下载请求使用 `credentials: 'omit'`，不附带 `WyHeader`，避免把 API Token 泄露给下载 CDN（自动化测试对这一点有硬断言）。
+- 公开配置（`PublicSettings`）和诊断信息均不包含 Token 明文，也不暴露任何自定义端点字段。错误消息和日志统一做脱敏处理。
+- 本地仓库文件操作只针对用户选定的目录句柄，不读取句柄之外的磁盘路径；根目录、浏览器根节点和企业托管目录永不写入或删除。
+
+---
+
+## 8. 常用命令与测试
+
+| 命令 | 作用 |
+|---|---|
+| `npm install` | 安装依赖 |
+| `npm run build` | 构建共享核心与扩展，产出 `extension/dist` |
+| `npm run typecheck` | 对共享包与扩展执行严格 TypeScript 检查 |
+| `npm test` | 运行 Vitest 单元与协议测试（合并、DAG、本地 diff、写入计划、微云哈希对拍、账号名策略） |
+| `npm run e2e:local` | 无桥真实 Chrome 多 Profile 本地文件夹端到端测试（自动操作目录选择框） |
+| `npm run e2e:weiyun` | 无桥真实 Chrome 多 Profile 微云 MCP 全链路端到端测试（本地仿真微云） |
+| `npm run smoke:weiyun -- --help` | 查看真实微云 API 手动冒烟脚本用法 |
+| `npm run keys:init` | 可选：本地生成新的扩展公钥/私钥（私钥存 `keys/` 已被忽略） |
+
+测试说明：
+- 端到端测试通过 Chrome CDP `Extensions.loadUnpacked` 把扩展加载到**临时用户目录**的多个测试 Chrome 实例中，不会碰你日常使用的 Chrome 配置文件；本地仓库和 Profile 临时数据都放在项目 `.tmp-e2e/` 下并在结束后清理。
+- 本地文件夹 E2E 使用 `e2e/pick-folder.ps1`（Windows UIAutomation + 原生鼠标消息）自动完成真实系统目录选择框和权限气泡操作，**完全不写注册表**。
+- 微云 E2E 使用本地回环 `127.0.0.1` 的微云 MCP 协议仿真服务，覆盖上传分片状态机、秒传、带 Cookie 下载、回收站删除与授权/额度错误码。
+
+### 手动验证你的真实微云账号
+微云冒烟脚本只在你指定的专用测试目录下建独立的 `smoke-<时间戳>` 子目录，上传小文件与跨多块大文件、列表核对、下载逐字节比对后移入微云回收站，不触碰任何其它云端文件。
+
+PowerShell（安全输入 Token，不回显也不写入命令行历史）：
+```powershell
+$sec = Read-Host -AsSecureString "输入微云 API Key"
+$ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+$plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
+[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
+$plain | npm run smoke:weiyun -- --token-stdin
+```
+
+也可以用环境变量 `WEIYUN_MCP_TOKEN` 传入后运行 `npm run smoke:weiyun`。
+
+---
+
+## 9. 已知限制
+
+1. **修改时间来源**：`chrome.bookmarks` 不提供书签最后修改时间（只有创建时间和最近打开时间）。扩展通过事件与防抖 diff 记录观测到的变更时间，新建书签参考 `dateAdded`，逐字段维护 Stamp。单侧变更按基线差异判断，不依赖时钟；时间戳主要用于并发冲突的推荐与 `newest-wins`。
+2. **微云配额与限流**：微云 MCP 不提供剩余额度查询接口。遇到日额度耗尽（`117401`）会暂停自动同步并提示；授权失效（`117402`、`117407`）会提示重新获取 API Key；频率超限（`190054`）和网络异常会自动指数退避重试（最多 4 次）。
+3. **本地文件夹权限与目录限制**：需要 Chrome 授予目录读写权限；系统敏感目录无法通过 Chrome 目录选择器选作仓库（浏览器平台限制）。
+4. **手机端**：Android/iOS Chrome 不支持第三方扩展。手机端通过 Chrome 自带同步同步到某个电脑 Profile 的书签变化，可以被本扩展捕获并同步到其它账号。
+5. **特殊协议书签**：`chrome://` 等浏览器限制 URL 若被 Chrome 写入接口拒绝，会单独列在报告的 `applyErrors` 中，不影响其它书签，也不会被误当作远端删除推回仓库。
+
+---
+
+## 10. 项目结构
+
+```text
+packages/shared/   纯 TS 核心：SHA-256/canonical JSON、三方合并、DAG、本地 diff、安全写入计划、备份、微云上传哈希协议
+extension/         MV3 扩展源码：后台同步引擎、IndexedDB 存储、File System Access 本地仓库、纯 TS 微云 MCP 客户端（fetch + DNR）、React 界面
+e2e/               微云 MCP 仿真服务、多 Profile Chrome 测试工具、目录选择 UI 自动化脚本与两套无桥端到端测试
+scripts/           扩展公钥与图标生成工具、真实微云 API 冒烟脚本
+```

@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "多账号书签同步（本地 / 微云）",
+  "version": "1.0.0",
+  "description": "在多个 Google 账号（Chrome 配置文件）之间通过本地文件夹或腾讯微云同步书签，支持 Git 式版本历史与三方合并冲突解决。",
+  "permissions": [
+    "bookmarks",
+    "storage",
+    "alarms",
+    "notifications",
+    "declarativeNetRequest",
+    "identity",
+    "identity.email"
+  ],
+  "host_permissions": [
+    "https://*/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "多账号书签同步",
+    "default_popup": "popup.html"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6gDmqVeNPedrX7Uru9Fp1hXbkGB0/um3YeXn7efQu/SaC0lLcWX1ObMrO9U8M2WaxzSEPa76FovMO7yZ9UhwleZ8oGKrg7OQhY3oxyZcMSFXTUZs6jaSwZMcJOTOaVu8A+tsEg/h6U9yMuf0YpvYU4TX+TEa6N98z3VzVmpYtnUWcDYBnf6N56/PmKRYNxsjXAkrL/5pVb6qt6HvoeGTOTlxan21TxPVZWgQaLdgCQ6S0YZPXaJT0ThB5k5e0zs5QfCHa+WuVRpEzXlUgQLDTgL2XcNdShpQxqaR07iSlkEATCh+BMuT/7uslA8IeyS2H+qYrWynMqYDdLPQk3G6mQIDAQAB"
+}

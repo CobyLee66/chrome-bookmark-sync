@@ -1,0 +1,35 @@
+{
+  "name": "chrome-bookmark-sync",
+  "version": "1.0.0",
+  "private": true,
+  "description": "多 Google 账号 Chrome 书签同步（本地文件夹 / 腾讯微云，Git 式版本与冲突合并）",
+  "workspaces": [
+    "packages/shared",
+    "extension"
+  ],
+  "scripts": {
+    "keys:init": "node scripts/generate-extension-key.mjs",
+    "build": "npm run build -w @bookmark-sync/shared && npm run build -w @bookmark-sync/extension",
+    "typecheck": "npm run typecheck -w @bookmark-sync/shared && npm run typecheck -w @bookmark-sync/extension",
+    "test": "vitest run packages/shared extension/src",
+    "smoke:weiyun": "vite-node scripts/weiyun-smoke.ts",
+    "e2e:local": "node e2e/sync-local.e2e.mjs",
+    "e2e:weiyun": "node e2e/sync-weiyun-mock.e2e.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.10",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "playwright": "^1.53.0",
+    "typescript": "~5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.2.4"
+  },
+  "dependencies": {
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zod": "3.25.76"
+  }
+}

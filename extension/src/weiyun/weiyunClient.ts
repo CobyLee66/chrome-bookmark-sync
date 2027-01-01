@@ -1,0 +1,1265 @@
+import { sha256Hex } from '@bookmark-sync/shared/canonical';
+import {
+  calcUploadParamsFromBytes,
+  WEIYUN_BLOCK_SIZE,
+} from '@bookmark-sync/shared/weiyunProtocol';
+import { BridgeRpcError, cleanErrorMessage, ERROR_KINDS } from '../runtime/errors';
+import { toBase64 } from './encodeHelpers';
+
+export { WEIYUN_BLOCK_SIZE };
+
+export const DEFAULT_WEIYUN_ENDPOINT = 'https://www.weiyun.com/api/v3/mcpserver';
+export const DOWNLOAD_LINK_TTL_MS = 240_000;
+export const DOWNLOAD_PREFETCH_BATCH_SIZE = 50;
+export const DEFAULT_TIMEOUT_MS = 120_000;
+
+const RETRYABLE_BUSINESS_CODES = new Set([190054, 117406, 50000]);
+const SECRET_KV_RE =
+  /((?:mcp_token|token|cookie|authorization)["']?\s*[:=]\s*["']?)((?:[Bb]earer\s+)?[^\s,;"'}\]&]+)/gi;
+
+let nextDnrRuleId = 500_000;
+const activeDnrRuleIds = new Set<number>();
+
+class RetryableTransportError extends Error {
+  constructor(
+    message: string,
+    readonly httpStatus?: number,
+  ) {
+    super(message);
+    this.name = 'RetryableTransportError';
+  }
+}
+
+export interface DirInfo {
+  key: string;
+  parentKey: string;
+  path: string;
+}
+
+export type WeiyunDirInfo = DirInfo;
+
+export interface DirInfoLike {
+  key?: string;
+  dirKey?: string;
+  parentKey?: string;
+  parent_key?: string;
+  path?: string;
+}
+
+export interface WeiyunDirEntry {
+  dirName: string;
+  dirKey: string;
+}
+
+export interface WeiyunFileEntryRaw {
+  fileId: string;
+  filename: string;
+  fileSize: number;
+  fileMtime: number;
+  fileCtime: number;
+}
+
+export interface WeiyunListResult {
+  pdirKey: string;
+  dirs: WeiyunDirEntry[];
+  files: WeiyunFileEntryRaw[];
+}
+
+export interface UploadBytesOptions {
+  parentDirKey: string;
+  parentKey?: string;
+  remoteName: string;
+}
+
+export interface WeiyunUploadResult {
+  fileId: string;
+  filename: string;
+  fileSize: number;
+  renamed: boolean;
+}
+
+export interface WeiyunDownloadFileInput {
+  fileId: string;
+  fileName?: string;
+  filename?: string;
+  fileSize?: number;
+  pdirKey?: string;
+}
+
+export type DownloadLinkTestFile = WeiyunDownloadFileInput;
+
+export interface ReadObjectsBytesItem {
+  fileId: string;
+  filename?: string;
+  text: string | null;
+  error?: string;
+}
+
+export type DownloadWithCookieFn = (
+  url: string,
+  cookie: string,
+  signal?: AbortSignal,
+) => Promise<Response>;
+
+export interface WeiyunClientOptions {
+  endpoint?: string;
+  timeoutMs?: number;
+  uploadChannelConcurrency?: number;
+  sleep?: (ms: number) => Promise<void>;
+  downloadWithCookie?: DownloadWithCookieFn;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isLoopbackHttpHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+export function isAllowedWeiyunUrl(url: unknown): url is string {
+  if (typeof url !== 'string' || !url) return false;
+  try {
+    const u = new URL(url);
+    if (u.protocol === 'https:' && Boolean(u.hostname)) return true;
+    if (u.protocol === 'http:' && isLoopbackHttpHost(u.hostname)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isCredentialOrQuotaError(err: unknown): boolean {
+  const kind =
+    err && typeof err === 'object' ? (err as { kind?: unknown }).kind : undefined;
+  return kind === ERROR_KINDS.credentialExpired || kind === ERROR_KINDS.quotaExhausted;
+}
+
+function toInt(value: unknown, fallback = 0): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
+
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function allocateDnrRuleId(): number {
+  for (let i = 0; i < 1_000_000; i++) {
+    const id = nextDnrRuleId;
+    nextDnrRuleId = nextDnrRuleId >= 899_999_999 ? 500_000 : nextDnrRuleId + 1;
+    if (!activeDnrRuleIds.has(id)) {
+      activeDnrRuleIds.add(id);
+      return id;
+    }
+  }
+  throw new BridgeRpcError('无法分配下载请求规则编号', 'mcp-error');
+}
+
+export function normalizeDirInfo(input?: DirInfoLike | null): DirInfo | null {
+  if (!input || typeof input !== 'object') return null;
+  const key = String(input.key ?? input.dirKey ?? '');
+  if (!key) return null;
+  const parentKey = String(input.parentKey ?? input.parent_key ?? '');
+  const path = input.path !== undefined ? String(input.path) : 'd';
+  return { key, parentKey, path };
+}
+
+export class WeiyunClient {
+  readonly token: string;
+  readonly endpoint: string;
+  readonly tokenFingerprint: string;
+  readonly timeoutMs: number;
+  readonly uploadChannelConcurrency: number;
+
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly downloadWithCookieFn: DownloadWithCookieFn;
+  private readonly fetchImpl: typeof fetch;
+  private readonly externalSignal?: AbortSignal;
+
+  private requestId = 0;
+  private readonly dirCache = new Map<string, DirInfo>();
+  private dirCreateChain: Promise<unknown> = Promise.resolve();
+  private readonly downloadLinks = new Map<string, { url: string; cookie: string; time: number }>();
+
+  constructor(
+    token: string,
+    endpointOrOptions?: string | WeiyunClientOptions | null,
+    maybeOptions?: WeiyunClientOptions,
+  ) {
+    if (typeof token !== 'string') {
+      throw new BridgeRpcError('微云 Token 为空或格式不正确', ERROR_KINDS.credentialExpired);
+    }
+    const cleanToken = token.trim();
+    if (!cleanToken || /\s/.test(cleanToken)) {
+      throw new BridgeRpcError('微云 Token 为空或格式不正确', ERROR_KINDS.credentialExpired);
+    }
+
+    let opts: WeiyunClientOptions;
+    if (endpointOrOptions && typeof endpointOrOptions === 'object') {
+      opts = { ...endpointOrOptions };
+    } else {
+      opts = { ...(maybeOptions ?? {}) };
+      if (typeof endpointOrOptions === 'string') opts.endpoint = endpointOrOptions;
+    }
+
+    const url =
+      opts.endpoint !== undefined && opts.endpoint !== null && opts.endpoint !== ''
+        ? String(opts.endpoint)
+        : DEFAULT_WEIYUN_ENDPOINT;
+    if (!isAllowedWeiyunUrl(url)) {
+      throw new BridgeRpcError('微云端点必须使用 HTTPS（本机回环地址除外）', ERROR_KINDS.badRequest);
+    }
+
+    this.token = cleanToken;
+    this.endpoint = url;
+    this.tokenFingerprint = sha256Hex(cleanToken);
+    this.timeoutMs = Math.max(1, Number(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
+    this.uploadChannelConcurrency = Math.max(
+      1,
+      Math.trunc(Number(opts.uploadChannelConcurrency ?? 4) || 4),
+    );
+    this.sleepFn = opts.sleep ?? defaultSleep;
+    this.downloadWithCookieFn = opts.downloadWithCookie ?? this.fetchWithCookieViaDnr.bind(this);
+    this.fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.externalSignal = opts.signal;
+  }
+
+  get token_fingerprint(): string {
+    return this.tokenFingerprint;
+  }
+
+  get url(): string {
+    return this.endpoint;
+  }
+
+  private redact(text: unknown): string {
+    let raw = text === undefined || text === null ? '' : String(text);
+    raw = raw.replace(SECRET_KV_RE, (_m, prefix: string) => `${prefix}[已脱敏]`);
+    raw = raw.replace(/mcp_token=[^\s,;]+/gi, 'mcp_token=[已脱敏]');
+    if (this.token) raw = raw.split(this.token).join('[已脱敏]');
+    return cleanErrorMessage(raw.slice(0, 500), '');
+  }
+
+  private checkCancelled(): void {
+    if (this.externalSignal?.aborted) {
+      throw new BridgeRpcError('任务已取消', 'cancelled');
+    }
+  }
+
+  private async sleep(ms: number): Promise<void> {
+    this.checkCancelled();
+    await this.sleepFn(ms);
+    this.checkCancelled();
+  }
+
+  private async sleepBackoff(attempt: number): Promise<void> {
+    const delay = Math.min(8000, 2 ** attempt * 500) + Math.random() * 200;
+    await this.sleep(delay);
+  }
+
+  private makeTimeoutSignal(timeoutMs: number): { signal: AbortSignal; cancel: () => void } {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let onExternalAbort: (() => void) | undefined;
+    if (this.externalSignal) {
+      if (this.externalSignal.aborted) controller.abort();
+      else {
+        onExternalAbort = () => controller.abort();
+        this.externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    return {
+      signal: controller.signal,
+      cancel: () => {
+        clearTimeout(timer);
+        if (onExternalAbort && this.externalSignal) {
+          this.externalSignal.removeEventListener('abort', onExternalAbort);
+        }
+      },
+    };
+  }
+
+  private static extractErrorCode(value: unknown): number | null {
+    if (value === null || value === undefined || typeof value === 'boolean') return null;
+    if (typeof value === 'number') return Number.isFinite(value) ? Math.trunc(value) : null;
+    if (typeof value === 'object') {
+      const obj = value as Record<string, unknown>;
+      const rawCode = obj.code;
+      if (rawCode !== undefined && rawCode !== null && typeof rawCode !== 'boolean') {
+        if (typeof rawCode === 'number' && Number.isFinite(rawCode)) return Math.trunc(rawCode);
+        const s = String(rawCode).trim();
+        if (/^-?\d+$/.test(s)) return parseInt(s, 10);
+      }
+      return WeiyunClient.extractErrorCode(obj.msg ?? obj.message);
+    }
+    if (typeof value === 'string') {
+      const m = /\bcode\s*[:=]\s*(\d{5,})/i.exec(value);
+      if (m) return parseInt(m[1], 10);
+      const m2 = /\((\d{5,6})\)/.exec(value);
+      if (m2) return parseInt(m2[1], 10);
+    }
+    return null;
+  }
+
+  private serverMessage(error: unknown): string {
+    let raw = '';
+    if (error && typeof error === 'object') {
+      const obj = error as Record<string, unknown>;
+      const candidate = obj.msg ?? obj.message ?? obj.code ?? '';
+      raw = candidate === null || candidate === undefined ? '' : String(candidate);
+    } else {
+      raw = error === null || error === undefined ? '' : String(error);
+    }
+    return this.redact(raw);
+  }
+
+  private handleBusinessError(
+    code: number | null,
+    message: string,
+    attempt: number,
+  ): 'retry' {
+    if (code === 117401) {
+      throw new BridgeRpcError(
+        '微云今日调用额度已用完，任务已停止；请额度恢复后再试',
+        ERROR_KINDS.quotaExhausted,
+        code,
+      );
+    }
+    if (code === 117402 || code === 117407) {
+      throw new BridgeRpcError(
+        '微云授权已失效或被禁用，请重新连接微云',
+        ERROR_KINDS.credentialExpired,
+        code,
+      );
+    }
+    if (code !== null && RETRYABLE_BUSINESS_CODES.has(code) && attempt < 3) {
+      return 'retry';
+    }
+    const head = `微云操作失败（代码=${code !== null ? code : '未知'}）`;
+    throw new BridgeRpcError(
+      this.redact(message ? `${head}：${message}` : head),
+      ERROR_KINDS.mcpError,
+      code,
+    );
+  }
+
+  private async decodeRpcResponse(response: Response): Promise<Record<string, unknown>> {
+    if (!response.ok) {
+      let code: number | null = response.status;
+      throw new RetryableTransportError(`HTTP ${response.status}`, code);
+    }
+    const contentType = response.headers.get('content-type') ?? '';
+    if (contentType.toLowerCase().includes('text/event-stream')) {
+      const bodyText = await response.text();
+      for (const line of bodyText.split(/\r?\n/)) {
+        if (!line.startsWith('data:')) continue;
+        const raw = line.slice(5).trim();
+        if (!raw) continue;
+        let event: unknown;
+        try {
+          event = JSON.parse(raw);
+        } catch {
+          continue;
+        }
+        if (event && typeof event === 'object' && ('result' in event || 'error' in event)) {
+          return event as Record<string, unknown>;
+        }
+      }
+      throw new RetryableTransportError('微云服务返回了不完整的事件流');
+    }
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch (err) {
+      throw new RetryableTransportError(err instanceof Error ? err.message : String(err));
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new RetryableTransportError('微云响应不是 JSON 对象');
+    }
+    return payload as Record<string, unknown>;
+  }
+
+  async callTool(
+    tool: string,
+    args: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown>> {
+    let lastHttpStatus: number | null = null;
+    let lastErrText = '';
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      this.checkCancelled();
+      const reqId = ++this.requestId;
+      const { signal, cancel } = this.makeTimeoutSignal(this.timeoutMs);
+      try {
+        const response = await this.fetchImpl(this.endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            WyHeader: 'mcp_token=' + this.token,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: reqId,
+            method: 'tools/call',
+            params: { name: tool, arguments: args },
+          }),
+          credentials: 'omit',
+          signal,
+        });
+
+        const payload = await this.decodeRpcResponse(response);
+
+        if (payload.error !== undefined && payload.error !== null) {
+          const errObj = payload.error;
+          let code: number | null = null;
+          if (errObj && typeof errObj === 'object') {
+            const rawCode = (errObj as Record<string, unknown>).code;
+            if (rawCode !== undefined && rawCode !== null && rawCode !== '') {
+              code = WeiyunClient.extractErrorCode(rawCode);
+            }
+          }
+          const msg = this.serverMessage(errObj);
+          const head = `微云服务调用失败（JSON-RPC=${code !== null ? code : '未知'}）`;
+          throw new BridgeRpcError(
+            this.redact(msg ? `${head}：${msg}` : head),
+            ERROR_KINDS.mcpError,
+            code,
+          );
+        }
+
+        const rawResult = payload.result;
+        if (rawResult !== undefined && rawResult !== null && typeof rawResult !== 'object') {
+          throw new RetryableTransportError('微云 result 字段格式异常');
+        }
+        const result = (rawResult && typeof rawResult === 'object' ? rawResult : {}) as Record<
+          string,
+          unknown
+        >;
+        const content = Array.isArray(result.content) ? result.content : [];
+        const texts: string[] = content
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .filter((item) => item.type === 'text')
+          .map((item) => (typeof item.text === 'string' ? item.text : item.text ? String(item.text) : ''));
+
+        if (result.isError) {
+          let errObj: unknown = null;
+          for (const text of texts) {
+            try {
+              const parsed: unknown = text ? JSON.parse(text) : {};
+              if (
+                parsed &&
+                typeof parsed === 'object' &&
+                !Array.isArray(parsed) &&
+                (parsed as Record<string, unknown>).error
+              ) {
+                errObj = (parsed as Record<string, unknown>).error;
+                break;
+              }
+            } catch {
+              // keep searching other text items like the reference implementation
+            }
+          }
+          let code: number | null;
+          let message: string;
+          if (errObj !== null && errObj !== undefined) {
+            code = WeiyunClient.extractErrorCode(errObj);
+            message = this.serverMessage(errObj);
+          } else {
+            const joined = texts.join('\n');
+            code = WeiyunClient.extractErrorCode(joined);
+            message = this.serverMessage(joined);
+          }
+          if (this.handleBusinessError(code, message, attempt) === 'retry') {
+            await this.sleepBackoff(attempt);
+            continue;
+          }
+        }
+
+        let shouldRetryOuter = false;
+        for (const text of texts) {
+          let parsed: unknown;
+          try {
+            parsed = text ? JSON.parse(text) : {};
+          } catch (err) {
+            throw new RetryableTransportError(err instanceof Error ? err.message : String(err));
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            continue;
+          }
+          const rec = parsed as Record<string, unknown>;
+          if (rec.error) {
+            const code = WeiyunClient.extractErrorCode(rec.error);
+            const message = this.serverMessage(rec.error);
+            if (this.handleBusinessError(code, message, attempt) === 'retry') {
+              shouldRetryOuter = true;
+              break;
+            }
+          }
+          return rec;
+        }
+        if (shouldRetryOuter) {
+          await this.sleepBackoff(attempt);
+          continue;
+        }
+        return result;
+      } catch (err) {
+        if (err instanceof BridgeRpcError) throw err;
+        this.checkCancelled();
+        if (err instanceof RetryableTransportError && err.httpStatus !== undefined) {
+          lastHttpStatus = err.httpStatus;
+        }
+        lastErrText = err instanceof Error ? err.message : String(err);
+        if (attempt < 3) {
+          await this.sleepBackoff(attempt);
+          continue;
+        }
+        const code = lastHttpStatus ?? WeiyunClient.extractErrorCode(lastErrText);
+        const detail = this.redact(lastErrText);
+        throw new BridgeRpcError(
+          detail ? `连接微云失败，请检查网络后重试：${detail}` : '连接微云失败，请检查网络后重试',
+          ERROR_KINDS.mcpError,
+          code,
+        );
+      } finally {
+        cancel();
+      }
+    }
+    throw new BridgeRpcError('微云操作未完成', ERROR_KINDS.mcpError);
+  }
+
+  call(tool: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    return this.callTool(tool, args);
+  }
+
+  async rootPdirKey(): Promise<string> {
+    return this.getRootPdirKey();
+  }
+
+  async getRootPdirKey(): Promise<string> {
+    const { pdirKey } = await this.listDirPages(null, 0);
+    if (!pdirKey) {
+      throw new BridgeRpcError('微云根目录标识为空', ERROR_KINDS.mcpError);
+    }
+    return pdirKey;
+  }
+
+  async testConnection(): Promise<{
+    ok: true;
+    rootPdirKey: string;
+    tokenFingerprint: string;
+  }> {
+    const rootPdirKey = await this.getRootPdirKey();
+    return { ok: true, rootPdirKey, tokenFingerprint: this.tokenFingerprint };
+  }
+
+  private async listDirPages(
+    directory: DirInfoLike | null | undefined,
+    getType: number,
+  ): Promise<WeiyunListResult> {
+    const dir = normalizeDirInfo(directory);
+    let offset = 0;
+    let pdirKey = '';
+    const rawDirs: Array<Record<string, unknown>> = [];
+    const rawFiles: Array<Record<string, unknown>> = [];
+    const seen = new Set<string>();
+
+    while (true) {
+      this.checkCancelled();
+      const args: Record<string, unknown> = { limit: 50, offset, get_type: getType };
+      if (dir && dir.path !== '') {
+        args.dir_key = dir.key;
+        if (dir.parentKey) args.pdir_key = dir.parentKey;
+      }
+      const result = await this.callTool('weiyun.list', args);
+      pdirKey = String(result.pdir_key || pdirKey || '');
+      const pageDirs = Array.isArray(result.dir_list) ? result.dir_list : [];
+      const pageFiles = Array.isArray(result.file_list) ? result.file_list : [];
+
+      for (const rawItem of [...pageDirs, ...pageFiles]) {
+        const item =
+          rawItem && typeof rawItem === 'object' ? (rawItem as Record<string, unknown>) : {};
+        const identity = item.dir_key || item.file_id;
+        if (identity) {
+          const idStr = String(identity);
+          if (seen.has(idStr)) {
+            throw new BridgeRpcError('云端分页出现重复项目，已中止本轮同步', ERROR_KINDS.mcpError);
+          }
+          seen.add(idStr);
+        }
+      }
+
+      for (const d of pageDirs) {
+        if (d && typeof d === 'object') rawDirs.push(d as Record<string, unknown>);
+      }
+      for (const f of pageFiles) {
+        if (f && typeof f === 'object') rawFiles.push(f as Record<string, unknown>);
+      }
+
+      const count = pageDirs.length + pageFiles.length;
+      offset += count;
+      if (result.finish_flag) {
+        if (!pdirKey) {
+          throw new BridgeRpcError('云端列表缺少父目录标识，已中止本轮同步', ERROR_KINDS.mcpError);
+        }
+        return {
+          pdirKey,
+          dirs: rawDirs.map((d) => ({
+            dirName: String(d.dir_name ?? ''),
+            dirKey: String(d.dir_key ?? ''),
+          })),
+          files:
+            getType === 1
+              ? []
+              : rawFiles.map((f) => ({
+                  fileId: String(f.file_id ?? ''),
+                  filename: String(f.filename ?? ''),
+                  fileSize: toInt(f.file_size, 0),
+                  fileMtime: toInt(f.file_mtime, 0),
+                  fileCtime: toInt(f.file_ctime, 0),
+                })),
+        };
+      }
+      if (count === 0) {
+        throw new BridgeRpcError('云端分页没有进展，已中止本轮同步', ERROR_KINDS.mcpError);
+      }
+    }
+  }
+
+  listDir(directory?: DirInfoLike | null): Promise<WeiyunListResult> {
+    return this.listDirPages(directory ?? null, 0);
+  }
+
+  async listDirsOnly(directory?: DirInfoLike | null): Promise<WeiyunListResult> {
+    const res = await this.listDirPages(directory ?? null, 1);
+    return { pdirKey: res.pdirKey, dirs: res.dirs, files: [] };
+  }
+
+  private static splitPathSegments(path: string[] | string): string[] {
+    let raw: string[];
+    if (typeof path === 'string') {
+      raw = path.split(/[/\\]+/);
+    } else if (Array.isArray(path)) {
+      raw = [];
+      for (const item of path) {
+        if (typeof item !== 'string') {
+          throw new BridgeRpcError('云端目录段必须是字符串', ERROR_KINDS.badRequest);
+        }
+        raw.push(...item.split(/[/\\]+/));
+      }
+    } else {
+      throw new BridgeRpcError('云端目录路径必须是字符串或字符串数组', ERROR_KINDS.badRequest);
+    }
+    const parts: string[] = [];
+    for (const seg of raw) {
+      if (!seg) continue;
+      if (seg === '.' || seg === '..' || seg.includes('\x00')) {
+        throw new BridgeRpcError('云端目录路径包含非法目录段', ERROR_KINDS.mcpError);
+      }
+      parts.push(seg);
+    }
+    if (!parts.length) {
+      throw new BridgeRpcError('云端目录路径为空', ERROR_KINDS.badRequest);
+    }
+    return parts;
+  }
+
+  private cacheDir(fullPath: string, key: string, parentKey: string): DirInfo {
+    const info: DirInfo = { key: String(key), parentKey: String(parentKey || ''), path: fullPath };
+    this.dirCache.set(fullPath, info);
+    return info;
+  }
+
+  private deepestCachedDir(parts: string[]): { dir: DirInfo | null; length: number } {
+    for (let length = parts.length; length > 0; length--) {
+      const candidate = parts.slice(0, length).join('/');
+      const cached = this.dirCache.get(candidate);
+      if (cached) return { dir: cached, length };
+    }
+    return { dir: null, length: 0 };
+  }
+
+  async ensureDir(path: string[] | string): Promise<DirInfo> {
+    const parts = WeiyunClient.splitPathSegments(path);
+    const normalized = parts.join('/');
+    const immediate = this.dirCache.get(normalized);
+    if (immediate) return Promise.resolve({ ...immediate });
+
+    const run = this.dirCreateChain.then(async () => {
+      this.checkCancelled();
+      const cachedNow = this.dirCache.get(normalized);
+      if (cachedNow) return { ...cachedNow };
+
+      const { dir: cachedDir, length: startIndex } = this.deepestCachedDir(parts);
+      let current: DirInfo | null = cachedDir;
+      for (let index = startIndex; index < parts.length; index++) {
+        this.checkCancelled();
+        const part = parts[index];
+        const { pdirKey, dirs } = await this.listDirsOnly(current);
+        const parentKey = current !== null ? current.key : pdirKey;
+        const basePrefix = parts.slice(0, index).join('/');
+        let match: DirInfo | null = null;
+        for (const item of dirs) {
+          const name = item.dirName;
+          const dirKey = item.dirKey;
+          if (name && dirKey) {
+            const siblingPath = basePrefix ? `${basePrefix}/${name}` : name;
+            const info = this.cacheDir(siblingPath, dirKey, parentKey);
+            if (name === part) match = info;
+          }
+        }
+        if (match) {
+          current = match;
+          continue;
+        }
+        const created = await this.callTool('weiyun.create_dir', {
+          pdir_key: parentKey,
+          dir_name: part,
+        });
+        if (created.dir_name !== part || !created.dir_key) {
+          throw new BridgeRpcError('云端目录的实际名称与请求不一致，已停止写入', ERROR_KINDS.mcpError);
+        }
+        const createdPath = basePrefix ? `${basePrefix}/${part}` : part;
+        current = this.cacheDir(createdPath, String(created.dir_key), parentKey);
+      }
+      if (!current) {
+        throw new BridgeRpcError('云端目录路径为空', ERROR_KINDS.mcpError);
+      }
+      return { ...current };
+    });
+
+    this.dirCreateChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async uploadBytes(
+    bytes: Uint8Array,
+    parentOrOptions: string | DirInfoLike | UploadBytesOptions,
+    remoteName?: string,
+  ): Promise<WeiyunUploadResult> {
+    if (!(bytes instanceof Uint8Array)) {
+      throw new BridgeRpcError('上传内容必须是 Uint8Array', ERROR_KINDS.badRequest);
+    }
+
+    let parentDirKey = '';
+    let parentKeyForList = '';
+    let name = '';
+
+    if (typeof parentOrOptions === 'string') {
+      parentDirKey = parentOrOptions;
+      name = remoteName ?? '';
+    } else if (parentOrOptions && typeof parentOrOptions === 'object') {
+      const obj = parentOrOptions as UploadBytesOptions & DirInfoLike;
+      parentDirKey = String(obj.parentDirKey ?? obj.key ?? obj.dirKey ?? '');
+      parentKeyForList = String(obj.parentKey ?? '');
+      name = String(obj.remoteName ?? remoteName ?? '');
+      if (remoteName !== undefined && obj.remoteName === undefined) name = remoteName;
+    }
+
+    if (!parentDirKey || !name) {
+      throw new BridgeRpcError('上传缺少目标父目录或文件名', ERROR_KINDS.badRequest);
+    }
+    if (name.includes('/') || name.includes('\\') || name.includes('\x00')) {
+      throw new BridgeRpcError('上传文件名不能包含路径分隔符', ERROR_KINDS.badRequest);
+    }
+
+    const params = await Promise.resolve(calcUploadParamsFromBytes(bytes, name));
+    const fileSize = Number(params.file_size);
+    if (fileSize !== bytes.byteLength) {
+      throw new BridgeRpcError('文件大小参数与内容长度不一致', ERROR_KINDS.mcpError);
+    }
+
+    const preArgs: Record<string, unknown> = {
+      filename: name,
+      file_size: params.file_size,
+      file_sha: params.file_sha,
+      file_md5: params.file_md5,
+      block_sha_list: params.block_sha_list,
+      check_sha: params.check_sha,
+      check_data: params.check_data,
+      pdir_key: parentDirKey,
+    };
+
+    let knownFileId = '';
+    let previousMinOffset: number | null = null;
+    let repeated = 0;
+    const blockSize = WEIYUN_BLOCK_SIZE;
+
+    while (true) {
+      this.checkCancelled();
+      const pre = await this.callTool('weiyun.upload', preArgs);
+      if (pre.file_id) knownFileId = String(pre.file_id);
+      if (pre.file_exist || Number(pre.upload_state ?? 0) === 2) {
+        break;
+      }
+
+      const channels = Array.isArray(pre.channel_list) ? pre.channel_list : [];
+      const active = channels.filter(
+        (item): item is Record<string, unknown> =>
+          Boolean(item && typeof item === 'object') && Number((item as Record<string, unknown>).len ?? 0) > 0,
+      );
+      if (!active.length) {
+        throw new BridgeRpcError('上传响应没有可用分片，且不是完成状态', ERROR_KINDS.mcpError);
+      }
+
+      const minOffset = Math.min(...active.map((item) => Number(item.offset)));
+      if (previousMinOffset === minOffset) {
+        repeated += 1;
+        if (repeated > 3) {
+          throw new BridgeRpcError('上传分片多次没有进展', ERROR_KINDS.mcpError);
+        }
+      } else {
+        repeated = 0;
+      }
+      previousMinOffset = minOffset;
+
+      let doneFlag = false;
+      let stopFlag = false;
+      const initialUk = (pre.upload_key as string | undefined) ?? '';
+      const initialEx = (pre.ex as string | undefined) ?? '';
+      const initialCl = channels.map((raw) => {
+        const item = (raw ?? {}) as Record<string, unknown>;
+        return { id: Number(item.id), offset: Number(item.offset), len: Number(item.len) };
+      });
+
+      const runChannel = async (startChannel: Record<string, unknown>): Promise<void> => {
+        const cid = Number(startChannel.id);
+        let offset = Number(startChannel.offset);
+        let length = Number(startChannel.len);
+        let curCl = initialCl.map((item) => ({ ...item }));
+        let curUk = initialUk;
+        let curEx = initialEx;
+        let lastPair: [number, number] | null = null;
+
+        while (!doneFlag && !stopFlag) {
+          this.checkCancelled();
+          if (offset < 0 || length <= 0 || offset + length > fileSize) {
+            throw new BridgeRpcError('服务端返回了无效的上传分片范围', ERROR_KINDS.mcpError);
+          }
+          const chunk = bytes.slice(offset, offset + length);
+          if (chunk.byteLength !== length) {
+            throw new BridgeRpcError('本地文件在上传期间发生变化', ERROR_KINDS.mcpError);
+          }
+          const sendCl = curCl.map((item) => ({
+            id: item.id,
+            offset: item.offset,
+            len: item.id === cid ? length : item.len,
+          }));
+
+          const response = await this.callTool('weiyun.upload', {
+            filename: name,
+            file_size: fileSize,
+            file_sha: params.file_sha,
+            block_sha_list: [],
+            check_sha: params.check_sha,
+            upload_key: curUk,
+            channel_list: sendCl,
+            channel_id: cid,
+            ex: curEx,
+            file_data: toBase64(chunk),
+          });
+
+          if (response.file_id) knownFileId = String(response.file_id);
+          const state = Number(response.upload_state ?? 0);
+          if (state === 2) {
+            doneFlag = true;
+            return;
+          }
+          if (state === 3) return;
+          if (state !== 1) return;
+
+          const newCl = Array.isArray(response.channel_list) ? response.channel_list : [];
+          const nxtRaw = newCl.find(
+            (item) =>
+              item &&
+              typeof item === 'object' &&
+              Number((item as Record<string, unknown>).id ?? -1) === cid,
+          );
+          if (!nxtRaw) return;
+          const nxt = nxtRaw as Record<string, unknown>;
+          const nextOffset = Number(nxt.offset);
+          let nextLen = Number(nxt.len ?? 0);
+          if (nextLen === 0) {
+            if (nextOffset >= 0 && nextOffset < fileSize) {
+              nextLen = Math.min(blockSize, fileSize - nextOffset);
+            } else {
+              return;
+            }
+          }
+
+          const sameAsLast =
+            lastPair !== null && lastPair[0] === nextOffset && lastPair[1] === nextLen;
+          const sameAsCurrent = nextOffset === offset && nextLen === length;
+          if (sameAsLast || sameAsCurrent) return;
+          lastPair = [nextOffset, nextLen];
+
+          offset = nextOffset;
+          length = nextLen;
+          curCl = newCl.map((raw) => {
+            const item = (raw ?? {}) as Record<string, unknown>;
+            return {
+              id: Number(item.id),
+              offset: Number(item.offset),
+              len: Number(item.id) === cid ? nextLen : Number(item.len ?? 0),
+            };
+          });
+          if (response.ex) curEx = response.ex as string;
+          if (response.upload_key) curUk = String(response.upload_key);
+        }
+      };
+
+      const wave = active.slice(0, this.uploadChannelConcurrency);
+      const settled = await Promise.allSettled(
+        wave.map((ch) =>
+          runChannel(ch).catch((err) => {
+            stopFlag = true;
+            throw err;
+          }),
+        ),
+      );
+      const firstFailure = settled.find(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+      if (firstFailure) throw firstFailure.reason;
+
+      if (doneFlag) break;
+    }
+
+    return this.findUploadedFile(
+      { key: parentDirKey, parentKey: parentKeyForList, path: 'd' },
+      knownFileId,
+      fileSize,
+      name,
+    );
+  }
+
+  private async findUploadedFile(
+    parent: DirInfo,
+    fileId: string,
+    expectedSize: number,
+    remoteName: string,
+  ): Promise<WeiyunUploadResult> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      this.checkCancelled();
+      const { files } = await this.listDir(parent);
+      const match = fileId
+        ? files.find((item) => String(item.fileId || '') === String(fileId))
+        : files.find((item) => item.filename === remoteName);
+      if (match) {
+        const size = Number(match.fileSize || 0);
+        if (size !== expectedSize) {
+          throw new BridgeRpcError('上传后云端文件大小与本地不一致', ERROR_KINDS.mcpError);
+        }
+        const foundName = String(match.filename || remoteName);
+        return {
+          fileId: String(match.fileId || fileId || ''),
+          filename: foundName,
+          fileSize: size,
+          renamed: foundName !== remoteName,
+        };
+      }
+      if (attempt < 2) {
+        await this.sleep(500);
+      }
+    }
+    throw new BridgeRpcError('上传后复核未找到新文件，已保留现场供下轮恢复', ERROR_KINDS.mcpError);
+  }
+
+  private extractPrefetchItem(
+    item: string | { fileId?: string; file_id?: string; pdirKey?: string; pdir_key?: string },
+    defaultPdirKey: string,
+  ): { fid: string; pk: string } {
+    if (typeof item === 'string') return { fid: item, pk: defaultPdirKey };
+    const fid = String(item?.fileId ?? item?.file_id ?? '');
+    const pk = String(item?.pdirKey ?? item?.pdir_key ?? defaultPdirKey);
+    return { fid, pk };
+  }
+
+  async prefetchDownloadLinks(
+    files: Array<string | { fileId?: string; file_id?: string; pdirKey?: string; pdir_key?: string }>,
+    pdirKey = '',
+  ): Promise<void> {
+    const defaultPk = typeof pdirKey === 'string' ? pdirKey : '';
+    const now = Date.now();
+    const pending: Array<{ fid: string; pk: string }> = [];
+    const seen = new Set<string>();
+
+    for (const item of files ?? []) {
+      const { fid, pk } = this.extractPrefetchItem(item, defaultPk);
+      if (!fid || seen.has(fid)) continue;
+      const cached = this.downloadLinks.get(fid);
+      if (cached && now - cached.time < DOWNLOAD_LINK_TTL_MS) continue;
+      seen.add(fid);
+      pending.push({ fid, pk });
+    }
+
+    for (let start = 0; start < pending.length; start += DOWNLOAD_PREFETCH_BATCH_SIZE) {
+      this.checkCancelled();
+      const batch = pending.slice(start, start + DOWNLOAD_PREFETCH_BATCH_SIZE);
+      let result: Record<string, unknown>;
+      try {
+        result = await this.callTool('weiyun.download', {
+          items: batch.map((entry) => ({ file_id: entry.fid, pdir_key: entry.pk })),
+        });
+      } catch (err) {
+        if (isCredentialOrQuotaError(err)) throw err;
+        continue;
+      }
+      const entries = Array.isArray(result.items) ? result.items : null;
+      if (!entries) continue;
+      const fetchedAt = Date.now();
+      for (const raw of entries) {
+        if (!raw || typeof raw !== 'object') continue;
+        const entry = raw as Record<string, unknown>;
+        const fid = String(entry.file_id ?? '');
+        const url = entry.https_download_url ?? '';
+        const cookie = entry.cookie ?? '';
+        if (fid && isAllowedWeiyunUrl(url) && cookie) {
+          this.downloadLinks.set(fid, { url: String(url), cookie: String(cookie), time: fetchedAt });
+        }
+      }
+    }
+  }
+
+  private async getDownloadLink(
+    fileId: string,
+    pdirKey: string,
+  ): Promise<{ url: string; cookie: string }> {
+    const now = Date.now();
+    const cached = this.downloadLinks.get(fileId);
+    if (cached) {
+      if (now - cached.time < DOWNLOAD_LINK_TTL_MS) return { url: cached.url, cookie: cached.cookie };
+      this.downloadLinks.delete(fileId);
+    }
+    const result = await this.callTool('weiyun.download', {
+      items: [{ file_id: fileId, pdir_key: pdirKey }],
+    });
+    const items = Array.isArray(result.items) ? result.items : null;
+    if (!items || !items.length) {
+      throw new BridgeRpcError('微云返回的下载项目为空', ERROR_KINDS.mcpError);
+    }
+    const matched =
+      items.find(
+        (raw) =>
+          raw &&
+          typeof raw === 'object' &&
+          String((raw as Record<string, unknown>).file_id ?? '') === fileId,
+      ) ?? items[0];
+    const entry = matched && typeof matched === 'object' ? (matched as Record<string, unknown>) : {};
+    const url = String(entry.https_download_url || '');
+    const cookie = String(entry.cookie || '');
+    if (!isAllowedWeiyunUrl(url) || !cookie) {
+      throw new BridgeRpcError('微云下载响应不完整或下载地址不安全', ERROR_KINDS.mcpError);
+    }
+    this.downloadLinks.set(fileId, { url, cookie, time: Date.now() });
+    return { url, cookie };
+  }
+
+  private async fetchWithCookieViaDnr(
+    url: string,
+    cookie: string,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    if (!isAllowedWeiyunUrl(url)) {
+      throw new BridgeRpcError('下载地址必须使用 HTTPS（本机回环地址除外）', ERROR_KINDS.mcpError);
+    }
+    if (typeof chrome === 'undefined' || !chrome.declarativeNetRequest) {
+      throw new BridgeRpcError('当前环境不支持请求头注入，无法下载微云文件', ERROR_KINDS.mcpError);
+    }
+    const dnr = chrome.declarativeNetRequest;
+    const ruleId = allocateDnrRuleId();
+    const rule: chrome.declarativeNetRequest.Rule = {
+      id: ruleId,
+      priority: 1,
+      action: {
+        type: 'modifyHeaders',
+        requestHeaders: [{ header: 'Cookie', operation: 'set', value: cookie }],
+      },
+      condition: {
+        regexFilter: '^' + escapeRegexLiteral(url) + '$',
+        resourceTypes: ['xmlhttprequest', 'other'],
+      },
+    };
+
+    let added = false;
+    try {
+      await dnr.updateSessionRules({ addRules: [rule] });
+      added = true;
+      const resp = await fetch(url, {
+        method: 'GET',
+        credentials: 'omit',
+        ...(signal ? { signal } : {}),
+      });
+      const body = resp.status === 204 || resp.status === 304 ? null : await resp.arrayBuffer();
+      return new Response(body, {
+        status: resp.status,
+        statusText: resp.statusText,
+        headers: resp.headers,
+      });
+    } finally {
+      activeDnrRuleIds.delete(ruleId);
+      if (added) {
+        await dnr.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+      }
+    }
+  }
+
+  async downloadFileBytes(file: DownloadLinkTestFile, parentDirKey: string): Promise<Uint8Array> {
+    const fileId = String(file?.fileId ?? '');
+    if (!fileId || fileId.includes('/') || fileId.includes('\\') || fileId.includes('\x00')) {
+      throw new BridgeRpcError('下载文件标识不安全', ERROR_KINDS.mcpError);
+    }
+    const pdirKey = String(file.pdirKey ?? parentDirKey ?? '');
+    const expectedSize = Number(file.fileSize ?? 0);
+
+    let { url, cookie } = await this.getDownloadLink(fileId, pdirKey);
+    let refreshedLink = false;
+
+    while (true) {
+      this.checkCancelled();
+      const { signal, cancel } = this.makeTimeoutSignal(this.timeoutMs);
+      let response: Response;
+      try {
+        response = await this.downloadWithCookieFn(url, cookie, signal);
+      } catch (err) {
+        if (err instanceof BridgeRpcError) throw err;
+        throw new BridgeRpcError(
+          this.redact(`下载连接中断（${err instanceof Error ? err.name : 'Error'}）`),
+          ERROR_KINDS.mcpError,
+        );
+      } finally {
+        cancel();
+      }
+
+      if (
+        (response.status === 401 || response.status === 403 || response.status === 410) &&
+        !refreshedLink
+      ) {
+        refreshedLink = true;
+        this.downloadLinks.delete(fileId);
+        const next = await this.getDownloadLink(fileId, pdirKey);
+        url = next.url;
+        cookie = next.cookie;
+        continue;
+      }
+
+      if (response.status !== 200) {
+        throw new BridgeRpcError(`下载文件失败 HTTP ${response.status}`, ERROR_KINDS.mcpError);
+      }
+
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (expectedSize > 0 && bytes.byteLength !== expectedSize) {
+        throw new BridgeRpcError('下载文件大小与预期不一致', ERROR_KINDS.mcpError);
+      }
+      return bytes;
+    }
+  }
+
+  downloadBytes(file: DownloadLinkTestFile, parentDirKey: string): Promise<Uint8Array> {
+    return this.downloadFileBytes(file, parentDirKey);
+  }
+
+  downloadFiles(file: DownloadLinkTestFile, parentDirKey: string): Promise<Uint8Array> {
+    return this.downloadFileBytes(file, parentDirKey);
+  }
+
+  async readObjectsBytes(
+    items: Array<{ fileId: string; filename?: string; fileSize?: number }>,
+    parentDirKey: string,
+  ): Promise<ReadObjectsBytesItem[]> {
+    if (!items.length) return [];
+    try {
+      await this.prefetchDownloadLinks(
+        items.map((it) => ({ file_id: it.fileId, pdir_key: parentDirKey })),
+        parentDirKey,
+      );
+    } catch (err) {
+      if (isCredentialOrQuotaError(err)) throw err;
+    }
+
+    const out: Array<ReadObjectsBytesItem | undefined> = new Array(items.length);
+    let cursor = 0;
+    let fatalError: unknown = null;
+
+    const worker = async (): Promise<void> => {
+      while (fatalError === null) {
+        const index = cursor++;
+        if (index >= items.length) return;
+        const it = items[index];
+        try {
+          const bytes = await this.downloadFileBytes(it, parentDirKey);
+          const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          out[index] = { fileId: it.fileId, filename: it.filename, text };
+        } catch (err) {
+          if (isCredentialOrQuotaError(err)) {
+            fatalError = err;
+            return;
+          }
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          out[index] = {
+            fileId: it.fileId,
+            filename: it.filename,
+            text: null,
+            error: this.redact(rawMsg || '下载失败').slice(0, 200),
+          };
+        }
+      }
+    };
+
+    const workerCount = Math.min(3, items.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    if (fatalError !== null) throw fatalError;
+    return out.map(
+      (entry, i) =>
+        entry ?? {
+          fileId: items[i].fileId,
+          filename: items[i].filename,
+          text: null,
+          error: '下载未完成',
+        },
+    );
+  }
+
+  async readObjectText(file: DownloadLinkTestFile, parentDirKey: string): Promise<string> {
+    const bytes = await this.downloadFileBytes(file, parentDirKey);
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+
+  async deleteFilesBatch(
+    fileList: Array<{ file_id: string; pdir_key: string }>,
+    deleteCompletely = false,
+  ): Promise<Record<string, unknown>> {
+    if (!Array.isArray(fileList)) {
+      throw new BridgeRpcError('file_list 必须是数组', ERROR_KINDS.badRequest);
+    }
+    const normalized: Array<{ file_id: string; pdir_key: string }> = [];
+    const seen = new Set<string>();
+    for (const item of fileList) {
+      if (!item || !item.file_id || !item.pdir_key) {
+        throw new BridgeRpcError('删除项缺少 file_id 或 pdir_key', ERROR_KINDS.badRequest);
+      }
+      const key = `${item.file_id}\u0000${item.pdir_key}`;
+      if (seen.has(key)) {
+        throw new BridgeRpcError('删除批次包含重复文件标识', ERROR_KINDS.mcpError);
+      }
+      seen.add(key);
+      normalized.push({ file_id: String(item.file_id), pdir_key: String(item.pdir_key) });
+    }
+    if (!normalized.length) {
+      return { freed_space: 0, freed_index_cnt: 0 };
+    }
+    return this.callTool('weiyun.delete', {
+      file_list: normalized,
+      delete_completely: Boolean(deleteCompletely),
+    });
+  }
+}
+
+export { WeiyunClient as WeiyunMcpClient };
