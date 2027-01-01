@@ -29,8 +29,8 @@ const MODES: Array<{
   {
     mode: 'smart-merge',
     title: '智能合并',
-    scene: '适合：两边已各自积累很多书签的账号初次合并',
-    desc: '按目录结构对齐同名文件夹、按相同规范化 URL 一对一匹配合并重复书签，不会把书签抽到根目录；未匹配的文件夹和书签保留在各自原目录中，有标题分歧的可继续处理冲突。',
+    scene: '适合：两个独立书签库初次合并成并集（不同步删除！）',
+    desc: '按目录结构对齐同名文件夹、按规范化 URL 合并匹配书签，只做并集保留、不会删除书签：远端有而本机没有的书签会被保留并拉回本机。本机刚删过的书签若远端还有，用智能合并不会传播删除，请先建立共同基线后用右上角「立即同步」。',
   },
 ];
 
@@ -66,9 +66,19 @@ export function OnboardingSection(props: {
     }
   }, []);
 
+  const previewDepsKey = [
+    state.settings.backendType,
+    state.settings.localRepoDir,
+    state.settings.localRepoId ?? '',
+    state.settings.weiyunCloudPath,
+    state.settings.weiyunBinding?.repoId ?? '',
+    state.sync.lastSyncAt ?? 0,
+    state.sync.needsOnboarding ? 1 : 0,
+  ].join('|');
+
   useEffect(() => {
     void loadPreview();
-  }, [state, loadPreview]);
+  }, [previewDepsKey, loadPreview]);
 
   const handleBackup = async () => {
     setBackingUp(true);
@@ -154,6 +164,11 @@ export function OnboardingSection(props: {
           {preview.reason || '远端已有历史，请选择接入方式后再开始同步。'}
         </Banner>
       ) : null}
+
+      <Banner tone="info" title="日常增删改请点右上角「立即同步」">
+        只有完成首次接入、建立共同基线后的「立即同步」才会按三方合并传播删除（一端删除、另一端未改则同步删除）。
+        本向导仅用于首次加入仓库；其中「智能合并」只做并集合并，不会把本地删除上传到仓库。
+      </Banner>
 
       {!repoConfigured && !previewLoading ? (
         <Banner

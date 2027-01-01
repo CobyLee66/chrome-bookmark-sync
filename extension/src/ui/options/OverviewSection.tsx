@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { ViewState } from '../../protocol';
 import { Badge, Banner, Spinner } from '../components';
-import { formatTime, isLocalFolderSelectionMissing, openExtensionPage } from '../utils';
+import { formatTime, getActiveRepoId, isLocalFolderSelectionMissing, openExtensionPage } from '../utils';
 
 export function OverviewSection(props: {
   state: ViewState;
@@ -16,6 +16,10 @@ export function OverviewSection(props: {
     state.settings.localRepoDir,
     state.env.folderPermission,
   );
+  const activeRepoId = getActiveRepoId(state.settings);
+  const hasBaseline = state.branch.baseCommitIds.length > 0;
+  const noBaselineYet =
+    !hasBaseline && (state.localCounts.bookmarks + state.localCounts.folders > 0);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -80,9 +84,11 @@ export function OverviewSection(props: {
 
           <div className="card stat-tile">
             <div className="stat-tile-label">未推送差异数</div>
-            <div className="stat-tile-value">{state.branch.localBranchDiffItems}</div>
+            <div className="stat-tile-value">{noBaselineYet ? '—' : state.branch.localBranchDiffItems}</div>
             <div className="text-xs text-secondary">
-              本机书签 {state.localCounts.bookmarks} · 文件夹 {state.localCounts.folders}
+              {noBaselineYet
+                ? '尚未建立共同基线（未完成接入）'
+                : `本机书签 ${state.localCounts.bookmarks} · 文件夹 ${state.localCounts.folders}`}
             </div>
           </div>
 
@@ -174,9 +180,11 @@ export function OverviewSection(props: {
           </Banner>
         ) : null}
 
-        <div className="text-xs text-secondary">
+        <div className="text-xs text-secondary" title={activeRepoId ?? undefined}>
           最近同步时间：{formatTime(state.sync.lastSyncAt)}
-          {state.settings.localRepoId ? ` · 本地仓库 ID：${state.settings.localRepoId.slice(0, 8)}` : ''}
+          {activeRepoId
+            ? ` · 当前仓库 ID（${state.settings.backendType === 'weiyun' ? '微云' : '本地'}）：${activeRepoId.slice(0, 8)}`
+            : ''}
         </div>
       </div>
     </section>

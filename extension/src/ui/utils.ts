@@ -115,6 +115,20 @@ export function openExtensionPage(page: 'options.html' | 'conflicts.html', hash 
   chrome.tabs.create({ url });
 }
 
+export function getActiveRepoId(settings: {
+  backendType: string;
+  localRepoId?: string | null;
+  weiyunBinding?: { repoId?: string } | null;
+}): string | null {
+  if (settings.backendType === 'weiyun') {
+    return settings.weiyunBinding?.repoId ?? null;
+  }
+  if (settings.backendType === 'local-file') {
+    return settings.localRepoId ?? null;
+  }
+  return null;
+}
+
 export function isLocalFolderSelectionMissing(
   backendType: string,
   localRepoDir: string,

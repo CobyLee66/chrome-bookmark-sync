@@ -1,9 +1,39 @@
 import { describe, expect, it } from 'vitest';
 import {
   errorMentionsFolderPermission,
+  getActiveRepoId,
   isLocalFolderSelectionMissing,
   needsLocalFolderPermissionGrant,
 } from './utils';
+
+describe('getActiveRepoId', () => {
+  it('微云后端只返回微云绑定 repoId，绝不显示残留的本地 localRepoId', () => {
+    expect(
+      getActiveRepoId({
+        backendType: 'weiyun',
+        localRepoId: '81715fd9-old-local',
+        weiyunBinding: { repoId: 'a10d2316-weiyun-repo' },
+      }),
+    ).toBe('a10d2316-weiyun-repo');
+  });
+
+  it('微云后端未绑定时即使残留 localRepoId 也返回 null', () => {
+    expect(
+      getActiveRepoId({ backendType: 'weiyun', localRepoId: '81715fd9-old-local', weiyunBinding: null }),
+    ).toBeNull();
+  });
+
+  it('本地文件夹后端返回 localRepoId，忽略微云绑定', () => {
+    expect(
+      getActiveRepoId({
+        backendType: 'local-file',
+        localRepoId: '81715fd9-local',
+        weiyunBinding: { repoId: 'a10d2316-weiyun' },
+      }),
+    ).toBe('81715fd9-local');
+    expect(getActiveRepoId({ backendType: 'local-file', localRepoId: null })).toBeNull();
+  });
+});
 
 describe('local folder permission banner predicates', () => {
   it('未选择本地文件夹（无句柄 folderPermission=none）时不显示待授权，只算缺少文件夹', () => {

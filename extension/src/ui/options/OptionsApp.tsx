@@ -95,7 +95,6 @@ export function OptionsApp() {
 
   useEffect(() => {
     void refreshState();
-    void loadHistory();
     const initialHash = window.location.hash;
     if (initialHash) {
       window.setTimeout(() => {
@@ -112,7 +111,32 @@ export function OptionsApp() {
       window.removeEventListener('hashchange', onHashChange);
       if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
     };
-  }, [refreshState, loadHistory, scrollToHash, flashSection]);
+  }, [refreshState, scrollToHash, flashSection]);
+
+  useEffect(() => {
+    void loadHistory();
+  }, [
+    state?.sync.lastSyncAt,
+    state?.settings.backendType,
+    state?.settings.localRepoId,
+    state?.settings.weiyunBinding?.repoId,
+    loadHistory,
+  ]);
+
+  useEffect(() => {
+    const tick = () => {
+      if (document.visibilityState !== 'visible') return;
+      const el = document.activeElement;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) return;
+      void refreshState();
+    };
+    const timer = window.setInterval(tick, 5000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [refreshState]);
 
   const runSync = async (confirmLargeDelete: boolean) => {
     setSyncBusy(true);
