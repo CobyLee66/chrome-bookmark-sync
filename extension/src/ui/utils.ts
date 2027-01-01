@@ -114,3 +114,37 @@ export function openExtensionPage(page: 'options.html' | 'conflicts.html', hash 
   const url = chrome.runtime.getURL(page) + hash;
   chrome.tabs.create({ url });
 }
+
+export function isLocalFolderSelectionMissing(
+  backendType: string,
+  localRepoDir: string,
+  folderPermission: 'granted' | 'prompt' | 'denied' | 'none' | undefined,
+): boolean {
+  return backendType === 'local-file' && (!localRepoDir || folderPermission === 'none');
+}
+
+export function errorMentionsFolderPermission(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return Boolean(
+    /folder-permission|permission/i.test(text) ||
+      (text.includes('文件夹') && (text.includes('权限') || text.includes('授权'))),
+  );
+}
+
+export function needsLocalFolderPermissionGrant(input: {
+  backendType: string;
+  localRepoDir: string;
+  folderPermission: 'granted' | 'prompt' | 'denied' | 'none' | undefined;
+  lastErrorKind?: string | null;
+  lastError?: string | null;
+}): boolean {
+  if (input.backendType !== 'local-file') return false;
+  if (isLocalFolderSelectionMissing(input.backendType, input.localRepoDir, input.folderPermission)) {
+    return false;
+  }
+  return Boolean(
+    (input.folderPermission && input.folderPermission !== 'granted') ||
+      input.lastErrorKind === 'folder-permission-needed' ||
+      errorMentionsFolderPermission(input.lastError),
+  );
+}

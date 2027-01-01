@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { ViewState } from '../../protocol';
 import { Badge, Banner, Spinner } from '../components';
-import { formatTime, openExtensionPage } from '../utils';
+import { formatTime, isLocalFolderSelectionMissing, openExtensionPage } from '../utils';
 
 export function OverviewSection(props: {
   state: ViewState;
@@ -10,6 +10,12 @@ export function OverviewSection(props: {
 }) {
   const { state, onRefreshState, onNavigate } = props;
   const [refreshing, setRefreshing] = useState(false);
+  const isLocalBackend = state.settings.backendType === 'local-file';
+  const localFolderMissing = isLocalFolderSelectionMissing(
+    state.settings.backendType,
+    state.settings.localRepoDir,
+    state.env.folderPermission,
+  );
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -55,8 +61,8 @@ export function OverviewSection(props: {
             {state.settings.backendType === 'local-file' ? (
               <div className="text-xs text-secondary" style={{ marginTop: '4px' }}>
                 本地目录授权状态：
-                <Badge tone={state.env.folderPermission === 'granted' ? 'success' : 'warning'}>
-                  {state.env.folderPermission === 'granted' ? '已授权' : '待授权'}
+                <Badge tone={localFolderMissing ? 'neutral' : state.env.folderPermission === 'granted' ? 'success' : 'warning'}>
+                  {localFolderMissing ? '未选择' : state.env.folderPermission === 'granted' ? '已授权' : '待授权'}
                 </Badge>
               </div>
             ) : null}
@@ -91,7 +97,8 @@ export function OverviewSection(props: {
           </div>
         </div>
 
-        {state.settings.backendType === 'local-file' &&
+        {isLocalBackend &&
+        !localFolderMissing &&
         state.env.folderPermission &&
         state.env.folderPermission !== 'granted' ? (
           <Banner

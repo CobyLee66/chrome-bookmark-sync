@@ -6,8 +6,11 @@ import { requestFolderPermission } from '../../storage/localFolderHandle';
 import { Badge, Banner, Spinner } from '../components';
 import {
   downloadTextFile,
+  errorMentionsFolderPermission,
   formatTime,
   getErrorMessage,
+  isLocalFolderSelectionMissing,
+  needsLocalFolderPermissionGrant,
   openExtensionPage,
   reportTone,
   shortHash,
@@ -145,22 +148,23 @@ export function PopupApp() {
   const needsOnboarding =
     Boolean(state?.sync.needsOnboarding) || state?.sync.lastReport?.status === 'needs-onboarding';
   const isLocalBackend = state?.settings.backendType === 'local-file';
-  const folderPermission = state?.env.folderPermission;
-  const lastErrorMentionsFolderPermission = Boolean(
-    state?.sync.lastError &&
-      (/folder-permission|permission/i.test(state.sync.lastError) ||
-        (state.sync.lastError.includes('文件夹') &&
-          (state.sync.lastError.includes('权限') || state.sync.lastError.includes('授权')))),
-  );
-  const needsFolderPermissionGrant = Boolean(
-    isLocalBackend &&
-      ((folderPermission && folderPermission !== 'granted') ||
-        state?.sync.lastErrorKind === 'folder-permission-needed' ||
-        lastErrorMentionsFolderPermission),
-  );
-  const missingLocalFolder = Boolean(
-    isLocalBackend && (!state?.settings.localRepoDir || folderPermission === 'none'),
-  );
+  const lastErrorMentionsFolderPermission = errorMentionsFolderPermission(state?.sync.lastError);
+  const missingLocalFolder = state
+    ? isLocalFolderSelectionMissing(
+        state.settings.backendType,
+        state.settings.localRepoDir,
+        state.env.folderPermission,
+      )
+    : false;
+  const needsFolderPermissionGrant = state
+    ? needsLocalFolderPermissionGrant({
+        backendType: state.settings.backendType,
+        localRepoDir: state.settings.localRepoDir,
+        folderPermission: state.env.folderPermission,
+        lastErrorKind: state.sync.lastErrorKind,
+        lastError: state.sync.lastError,
+      })
+    : false;
 
   return (
     <div className="popup-shell">
@@ -170,10 +174,17 @@ export function PopupApp() {
           <h1 className="popup-title">多账号书签同步</h1>
         </div>
         {state ? (
-          <Badge tone="success">
-            <span className="dot dot-success" />
-            {state.settings.backendType === 'weiyun' ? '微云直连' : '本地文件夹'}
-          </Badge>
+          isLocalBackend && missingLocalFolder ? (
+            <Badge tone="neutral">
+              <span className="dot dot-muted" />
+              本地文件夹
+            </Badge>
+          ) : (
+            <Badge tone="success">
+              <span className="dot dot-success" />
+              {state.settings.backendType === 'weiyun' ? '微云直连' : '本地文件夹'}
+            </Badge>
+          )
         ) : (
           <Badge tone="neutral">加载中…</Badge>
         )}
@@ -285,26 +296,15 @@ export function PopupApp() {
           tone="warning"
           title="本地文件夹待授权"
           actions={
-            <div className="btn-group">
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                disabled={permBusy || syncing}
-                onClick={() => void handleGrantFolderPermission()}
-              >
-                {permBusy ? <Spinner size="sm" /> : null}
-                {permBusy ? '正在授权…' : '授权本地文件夹访问'}
-              </button>
-              {missingLocalFolder ? (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-secondary"
-                  onClick={() => openOptions('#repo')}
-                >
-                  去设置页选择本地文件夹
-                </button>
-              ) : null}
-            </div>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={permBusy || syncing}
+              onClick={() => void handleGrantFolderPermission()}
+            >
+              {permBusy ? <Spinner size="sm" /> : null}
+              {permBusy ? '正在授权…' : '授权本地文件夹访问'}
+            </button>
           }
         >
           当前配置文件的本地同步文件夹尚未授予读写权限。点击下方按钮授权后会立即重试同步。
