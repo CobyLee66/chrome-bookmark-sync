@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>隐私权政策 — 多账号书签同步（本地 / 微云）</title>
+  <meta name="description" content="多账号书签同步（本地 / 微云）Chrome 扩展的隐私权政策，包含数据收集、使用、共享、保留与删除说明以及 Chrome Web Store Limited Use 声明。" />
+  <style>
+    :root { --primary: #2563eb; --text: #0f172a; --muted: #475569; --border: #e2e8f0; --bg: #f8fafc; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; color: var(--text); background: var(--bg); line-height: 1.8; }
+    .wrap { max-width: 880px; margin: 0 auto; padding: 32px 20px 64px; }
+    .nav { margin-bottom: 18px; font-size: 14px; }
+    .nav a { color: var(--primary); text-decoration: none; margin-right: 16px; }
+    article { background: #fff; border: 1px solid var(--border); border-radius: 18px; padding: 36px 40px; box-shadow: 0 2px 10px rgba(15,23,42,0.04); }
+    h1 { font-size: 28px; margin: 0 0 8px; line-height: 1.35; }
+    h2 { font-size: 20px; margin: 32px 0 12px; padding-top: 8px; border-top: 1px solid #f1f5f9; }
+    h2:first-of-type { border-top: none; }
+    p { margin: 10px 0; }
+    ul, ol { padding-left: 24px; margin: 8px 0; }
+    li { margin: 7px 0; }
+    code { background: #f1f5f9; border-radius: 5px; padding: 1px 6px; font-size: 0.92em; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    a { color: var(--primary); }
+    .meta { color: var(--muted); font-size: 14px; margin-bottom: 20px; }
+    .box { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 12px; padding: 16px 20px; margin: 14px 0; font-size: 14.5px; }
+    .box p:first-child { margin-top: 0; font-weight: 600; color: #1e3a8a; }
+    .box p:last-child { margin-bottom: 0; }
+    .en-verbatim { font-weight: 700; }
+    @media (max-width: 640px) { article { padding: 24px 20px; } h1 { font-size: 23px; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav class="nav"><a href="../">← 返回项目主页</a><a href="https://github.com/CobyLee66/chrome-bookmark-sync/blob/main/PRIVACY.md">Markdown 版本</a></nav>
+    <article>
+      <h1>隐私权政策</h1>
+      <div class="meta">适用扩展：多账号书签同步（本地 / 微云）（Manifest V3 Chrome 扩展） · 生效日期：2027-01-01</div>
+
+      <p>本扩展是一个独立开发的第三方书签同步工具，帮助用户在多个 Chrome 配置文件（通常对应不同的 Google 账号）之间同步 Chrome 书签。本扩展<strong>没有由开发者运营的后端服务器</strong>，开发者不运营云端同步数据库，也不接收、不收集、不存储任何用户的书签内容或账号凭据。</p>
+
+      <h2>1. 本扩展处理哪些用户数据</h2>
+      <p>本扩展仅处理实现书签同步功能所必需的数据，具体包括：</p>
+      <ol>
+        <li><strong>书签数据</strong>：书签的标题、URL（网页地址）、所属文件夹层级、目录名称以及同级显示顺序。通过浏览器标准接口 <code>chrome.bookmarks</code> 读取和写入。</li>
+        <li><strong>身份验证信息（腾讯微云 API Key 与临时下载凭据）</strong>：仅在用户选择「腾讯微云」作为同步仓库时，由用户主动粘贴到设置页的腾讯微云 API Key。此外，从微云下载仓库文件时，会使用微云官方接口即时返回的临时下载 Cookie 作为该次下载的请求头凭据。</li>
+        <li><strong>个人身份信息（Chrome 账号邮箱地址）</strong>：通过浏览器接口 <code>chrome.identity.getProfileUserInfo({ accountStatus: 'ANY' })</code> 读取的当前 Chrome 配置文件主账号邮箱。它<strong>仅用于自动填入默认的「本机显示名称」（profileLabel）</strong>，以便在版本提交历史和冲突页面中区分不同账号（Chrome 公开接口只返回邮箱而不提供昵称）。本扩展<strong>不会</strong>请求或获取 OAuth 访问令牌（不使用 <code>getAuthToken</code> 或 <code>launchWebAuthFlow</code>），不读取通讯录或其它 Google 账号信息。</li>
+        <li><strong>同步元数据与冲突处理记录</strong>：版本提交哈希、父提交引用、提交时间、提交作者显示名称（即上述显示名称标签）、合并统计、用户选择的冲突解决方案记录，以及字段修改时间戳。</li>
+        <li><strong>本地配置、目录句柄与自动备份</strong>：用户的同步偏好设置（如同步根目录范围、自动同步开关、同步间隔、冲突策略）、用户授权选择的本地文件夹句柄，以及最多 20 份本地自动备份快照。</li>
+      </ol>
+      <p>本扩展<strong>不处理</strong>以下数据：网页浏览历史记录、网页正文或 DOM 内容（本扩展<strong>不包含任何内容脚本 content scripts</strong>，不会向网页注入代码）、地理位置、财务或付款信息、健康信息、个人通信内容、密码或表单填写数据。</p>
+
+      <h2>2. 数据如何收集与存储</h2>
+      <ul>
+        <li>所有用户数据均来自用户主动使用扩展功能时触发的浏览器接口读取，或用户在设置页手动输入的 API Key 与偏好设置。</li>
+        <li>设置与微云 API Key 保存在当前 Chrome 配置文件的 <code>chrome.storage.local</code> 中。<strong>本扩展从不使用 <code>chrome.storage.sync</code></strong>，因此 API Key 和本机配置不会通过 Chrome 账号漫游到其它 Google 账号或设备。</li>
+        <li>本地目录句柄、同步基线、提交与快照缓存、冲突解决记录和本地自动备份保存在当前 Chrome 配置文件的扩展 IndexedDB 数据库中，同样只留在本机。</li>
+      </ul>
+
+      <h2>3. 数据的使用方式</h2>
+      <p>收集或处理的所有数据仅用于提供和维持本扩展的核心单一用途——书签同步与版本管理：</p>
+      <ul>
+        <li>读取本机书签并与同步仓库版本进行三方合并（包括传播单侧新增、修改、移动和删除）。</li>
+        <li>将合并后的书签写回本机 Chrome，保持文件夹层级和显示顺序。</li>
+        <li>在用户选择微云模式时，调用腾讯微云官方接口上传/下载同步仓库的快照、提交和引用文件，并进行冲突检测、配额与鉴权错误提示。</li>
+        <li>在并发修改需要人工决定时，在冲突页展示三方版本对比并在用户提交选择后记录解决方案，供同一同步组内的其它配置文件继承。</li>
+        <li>在用户进行覆盖、回滚或恢复操作前，将本机当前书签快照写入本地 IndexedDB 自动备份，方便误操作恢复。</li>
+      </ul>
+
+      <h2>4. 数据的传输与共享对象</h2>
+      <p>本扩展<strong>不向开发者或任何广告商、数据分析商传输用户数据</strong>，也<strong>不出售或出租任何用户数据</strong>。用户数据只会流向以下由用户自己选择的同步目的地：</p>
+      <ol>
+        <li><strong>本地文件夹仓库模式</strong>：数据仅在用户本机 Chrome 配置文件与用户亲自选定并授权的本地磁盘目录之间读写，<strong>不经过任何网络服务器</strong>。同一台电脑上的其它 Chrome 配置文件访问该共享目录时即可同步。</li>
+        <li><strong>腾讯微云仓库模式</strong>：数据仅在用户的 Chrome 与<strong>用户本人指定的腾讯微云账号和云端目录</strong>之间传输，受腾讯微云服务条款与隐私政策约束：
+          <ul>
+            <li>元数据接口请求固定发往腾讯微云官方 MCP 地址 <code>https://www.weiyun.com/api/v3/mcpserver</code>（HTTPS），用户 API Key 通过 <code>WyHeader</code> 请求头仅发送给微云官方服务用于鉴权。</li>
+            <li>上传文件通过 HTTPS 上传至微云接口分配的存储地址。</li>
+            <li>下载文件时，下载请求 <code>fetch</code> 明确使用 <code>credentials: 'omit'</code>（不自动附带浏览器 Cookie，也不附带 <code>WyHeader</code> API Token），仅通过 <code>declarativeNetRequest</code> 的临时会话规则对<strong>该次下载的精确 URL</strong> 注入微云接口返回的临时下载 Cookie；下载结束后在 <code>finally</code> 中立即删除该规则。</li>
+          </ul>
+        </li>
+        <li><strong>关于显示名称（账号邮箱）</strong>：如果默认显示名称为当前 Chrome 账号邮箱，该字符串会作为提交的作者标签保存在同步仓库的版本记录里。使用本地文件夹仓库时仅写入本机共享目录；使用微云仓库时仅写入用户自己的微云同步目录，供同一同步组内的用户本人其它账号查看。用户可在「同步与合并偏好」中随时把它改成任意自定义名称。</li>
+      </ol>
+      <p>此外，仅在以下法定例外情况下才可能披露数据：遵守适用法律法规或有效法律程序的要求，或为保护用户、浏览器及扩展安全所必需且符合法律规定的安全调查。</p>
+
+      <h2>5. 数据安全与加密</h2>
+      <ul>
+        <li>与微云服务的网络通信一律使用 HTTPS（TLS）加密。代码层面的地址白名单校验（<code>isAllowedWeiyunUrl</code>）禁止非 HTTPS 网络地址（仅允许本机回环地址 <code>127.0.0.1</code>、<code>localhost</code>、<code>::1</code> 用于本地测试/自定义回环端点，生产默认端点为官方 HTTPS 地址）。</li>
+        <li>API Key 和临时下载 Cookie 不会出现在导出给用户的诊断信息明文里，错误信息会做脱敏处理；下载请求不会把 API Key 带给下载 CDN。</li>
+        <li>扩展包内所有代码均在安装包本地打包执行，不加载或执行任何远程脚本代码，不使用 <code>eval</code> 或 <code>new Function</code> 执行远程内容。下载的 JSON 仅作为数据解析，不作为代码执行。</li>
+      </ul>
+
+      <h2>6. 数据保留期限与删除方式</h2>
+      <ul>
+        <li><strong>本地自动备份</strong>：最多保留最近 20 份快照，超出后自动删除最旧的备份。</li>
+        <li><strong>本地扩展数据</strong>：目录句柄、设置、API Key、同步缓存、提交缓存与备份快照保留在当前浏览器的扩展存储中，直到用户执行以下任一操作：
+          <ul>
+            <li>在设置页点击「清除本地文件夹绑定」清除本地目录句柄与本地绑定信息；</li>
+            <li>在「同步与合并偏好」或仓库配置中清除微云 API Key / 微云绑定；</li>
+            <li>在 <code>chrome://extensions</code> 中清除本扩展的存储数据或直接卸载本扩展（卸载扩展会由浏览器彻底删除本扩展的全部本地存储）。</li>
+          </ul>
+        </li>
+        <li><strong>共享同步仓库中的数据</strong>：本地文件夹仓库中的文件由用户直接通过文件系统删除或管理；腾讯微云中的同步仓库文件保存在用户自己的微云网盘目录中，用户可随时在微云网页或客户端中删除（默认移入微云回收站，可在回收站彻底删除或恢复）。本扩展的「历史整理」功能在清理过期历史对象时，对本地只移入 <code>_archive</code> 归档目录，对微云使用 <code>delete_completely=false</code> 移入微云回收站，绝不擅自物理销毁数据。</li>
+      </ul>
+
+      <h2>7. 用户权利与透明控制</h2>
+      <p>用户无需注册任何扩展账号即可使用全部功能，并可随时：</p>
+      <ul>
+        <li>在设置页「备份与恢复」导出 Chrome 原生可导入的 HTML 书签备份或完整 JSON 快照，也可以从 JSON 备份恢复；</li>
+        <li>在设置页查看每个历史版本的内容差异，并将仓库回滚到任意历史版本（回滚会创建新提交而非篡改历史）；</li>
+        <li>随时修改或关闭自动同步、修改本机显示名称、更换或清除同步仓库绑定；</li>
+        <li>在「高级维护」中查看不含 API Key 明文的诊断信息，了解扩展当前状态。</li>
+      </ul>
+
+      <h2>8. Chrome Web Store Limited Use 声明</h2>
+      <div class="box">
+        <p class="en-verbatim">The use of information received from Google APIs will adhere to the Chrome Web Store User Data Policy, including the Limited Use requirements.</p>
+        <p>中文承诺与说明（对应有限使用四项要求）：</p>
+      </div>
+      <ul>
+        <li><strong>允许用途</strong>：对通过 Google API（包括 Chrome 身份与书签相关接口）获取的信息，仅用于提供或改善本扩展已披露的书签同步单一用途及直接相关的运行可靠性，不用于任何无关用途、用户画像、市场调研或信用评估/放贷。</li>
+        <li><strong>允许传输</strong>：除为提供书签同步核心功能所必需而传输到用户本人指定的同步目的地（用户本地目录或用户自己的腾讯微云账号）、为保护安全所必需、遵守适用法律要求或取得用户明确同意的情况外，不向任何第三方转让或披露用户数据。</li>
+        <li><strong>禁止广告</strong>：绝不将用户数据用于个性化广告、再营销或兴趣定向广告，绝不向广告平台、数据经纪商或信息转售商提供用户数据。</li>
+        <li><strong>禁止人工查阅</strong>：开发者没有任何服务器或渠道接收用户数据，因此开发者及其人员不会阅读用户的任何书签或账号信息；仅在用户本人就特定问题明确同意提供支持信息（例如用户在 GitHub Issue 中主动贴出的脱敏日志）、数据已聚合匿名化、安全反滥用调查或法律要求时例外。</li>
+      </ul>
+
+      <h2>9. 第三方服务与品牌声明</h2>
+      <p>使用「腾讯微云」模式时，用户对微云的使用同时受腾讯微云的服务条款与隐私政策约束（微云官网：<a href="https://www.weiyun.com/">https://www.weiyun.com/</a>）。本扩展为独立第三方作品，与 Google 公司及腾讯公司均无官方隶属、赞助或背书关系；文中出现的 Chrome、Google、微云等名称仅用于准确说明功能接口或所兼容的存储服务。</p>
+
+      <h2>10. 政策变更与联系方式</h2>
+      <p>如本扩展处理用户数据的方式发生重大变化，本政策会同步更新并注明生效日期；涉及新增敏感数据收集或权限时，会通过扩展商店新版本审核与浏览器权限提示告知用户。</p>
+      <ul>
+        <li>联系邮箱：<a href="mailto:cobylee66@gmail.com">cobylee66@gmail.com</a></li>
+        <li>项目主页与源代码：<a href="https://github.com/CobyLee66/chrome-bookmark-sync">https://github.com/CobyLee66/chrome-bookmark-sync</a></li>
+        <li>问题反馈与支持：<a href="https://github.com/CobyLee66/chrome-bookmark-sync/issues">GitHub Issues</a></li>
+      </ul>
+    </article>
+  </div>
+</body>
+</html>

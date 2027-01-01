@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   VIRTUAL_ROOT_SET,
   isVirtualRoot,
+  filterTreeToVirtualRoots,
   virtualRootTitle,
   normalizeUrl,
   uuidV4,
@@ -55,7 +56,7 @@ describe('虚拟根与 URL/UUID 工具', () => {
     expect(VIRTUAL_ROOT_SET.size).toBe(3);
     expect(virtualRootTitle('root:bar')).toBe('书签栏');
     expect(virtualRootTitle('root:other')).toBe('其他书签');
-    expect(virtualRootTitle('root:mobile')).toBe('移动书签');
+    expect(virtualRootTitle('root:mobile')).toBe('移动设备书签');
   });
 
   it('normalizeUrl 规范化 http(s) 并 trim', () => {
@@ -200,7 +201,7 @@ describe('树遍历、路径与健康检查', () => {
     };
     expect(getBreadcrumbPath(tree, 'root:bar')).toBe('书签栏');
     expect(getBreadcrumbPath(tree, 'root:other')).toBe('其他书签');
-    expect(getBreadcrumbPath(tree, 'root:mobile')).toBe('移动书签');
+    expect(getBreadcrumbPath(tree, 'root:mobile')).toBe('移动设备书签');
     expect(getBreadcrumbPath(tree, 'bm')).toBe('书签栏 / 工作 / 项目 / 文档');
     expect(getBreadcrumbPath(tree, 'not-exist')).toBe('(已删除)');
     expect(isDescendant(tree, 'f', 'bm')).toBe(true);
@@ -286,5 +287,28 @@ describe('树遍历、路径与健康检查', () => {
       moved: 1,
       deleted: 1,
     });
+  });
+});
+
+
+describe('filterTreeToVirtualRoots 按启用虚拟根裁剪子树', () => {
+  it('只保留启用虚拟根下的完整子树与祖先链，不留下孤儿引用', () => {
+    const tree: NodeMap = {
+      fBar: makeNode('fBar', 'root:bar', '1', { kind: 'folder', title: '栏目录' }),
+      fBarSub: makeNode('fBarSub', 'fBar', '1', { kind: 'folder', title: '子目录' }),
+      bmBar: makeNode('bmBar', 'fBarSub', '1', { kind: 'bookmark', url: 'https://bar.example/' }),
+      fOther: makeNode('fOther', 'root:other', '2', { kind: 'folder', title: '其它目录' }),
+      fMob: makeNode('fMob', 'root:mobile', '3', { kind: 'folder', title: '手机目录' }),
+      bmMob: makeNode('bmMob', 'fMob', '2', { kind: 'bookmark', url: 'https://mob.example/' }),
+    };
+    const filtered = filterTreeToVirtualRoots(tree, ['root:bar', 'root:other']);
+    expect(Object.keys(filtered).sort()).toEqual(['bmBar', 'fBar', 'fBarSub', 'fOther']);
+    expect(filtered.bmBar.parentId).toBe('fBarSub');
+    expect(filtered.fBarSub.parentId).toBe('fBar');
+
+    const onlyMobile = filterTreeToVirtualRoots(tree, ['root:mobile']);
+    expect(Object.keys(onlyMobile).sort()).toEqual(['bmMob', 'fMob']);
+    expect(Object.keys(filterTreeToVirtualRoots(tree, [])).length).toBe(0);
+    expect(Object.keys(filterTreeToVirtualRoots(tree, ['root:bar', 'root:other', 'root:mobile']))).toHaveLength(6);
   });
 });

@@ -16,7 +16,9 @@
     "clear:weiyun": "vite-node scripts/clear-weiyun-repo.ts",
     "e2e:local": "node e2e/sync-local.e2e.mjs",
     "e2e:weiyun": "node e2e/sync-weiyun-mock.e2e.mjs",
-    "e2e:structure": "node e2e/sync-structure-order.e2e.mjs"
+    "e2e:structure": "node e2e/sync-structure-order.e2e.mjs",
+    "pack:store": "node scripts/package-store.mjs",
+    "assets:store": "node scripts/generate-store-assets.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.3.10",

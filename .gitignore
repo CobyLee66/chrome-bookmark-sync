@@ -18,6 +18,7 @@ __pycache__/
 .tmp/
 .tmp-e2e/
 .tmp-*/
+release/
 *.log
 .DS_Store
 Thumbs.db

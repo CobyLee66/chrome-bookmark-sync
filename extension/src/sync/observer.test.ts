@@ -725,3 +725,73 @@ describe('applyTreeToChrome 端到端（多根合并 + 顺序对齐 + 观测往�
     expect(allChromeIds).toContain('2');
   });
 });
+
+
+describe('applyTreeToChrome 非启用虚拟根作用域保护（移动设备书签根隔离）', () => {
+  const makeSyncNode = (
+    id: string,
+    kind: 'folder' | 'bookmark',
+    parentId: string,
+    title: string,
+    orderKey: string,
+    url?: string,
+  ): SyncNode => {
+    const st = createStampFactory('remote', 8000);
+    const stamps: SyncNode['stamps'] = { title: st(), parent: st(), order: st() };
+    if (kind === 'bookmark') stamps.url = st();
+    const n: SyncNode = { id, kind, parentId, title, orderKey, stamps };
+    if (kind === 'bookmark') n.url = url ?? '';
+    return n;
+  };
+
+  it('本机无可见 mobile 根（syncMobile=true 也无根）时，仓库的 root:mobile 目标绝不写入 other 根', async () => {
+    const tree: ExtraNode[] = [
+      makeNode('0', '', {
+        children: [
+          makeNode('1', '书签栏', { folderType: 'bookmarks-bar', children: [makeNode('c-b', '栏内', { url: 'https://bar.example/' })] }),
+          makeNode('2', '其他书签', { folderType: 'other', children: [makeNode('c-o', '其它内', { url: 'https://other.example/' })] }),
+        ],
+      }),
+    ];
+    const mock = installMockBookmarks(tree);
+    const settings = makeSettings({ syncBar: true, syncOther: true, syncMobile: true });
+
+    const target: NodeMap = {
+      nb: makeSyncNode('nb', 'bookmark', 'root:bar', '栏内', '1', 'https://bar.example/'),
+      no: makeSyncNode('no', 'bookmark', 'root:other', '其它内', '1', 'https://other.example/'),
+      mf: makeSyncNode('mf', 'folder', 'root:mobile', '手机目录', '1'),
+      mb: makeSyncNode('mb', 'bookmark', 'mf', '移动根下书签', '1', 'https://mob.example/'),
+    };
+    const result = await applyTreeToChrome(target, settings, 'scope-test');
+    expect(result.errors).toEqual([]);
+    expect(result.unappliedNodeIds).toEqual([]);
+    expect(mock.childOrder('2')).toEqual(['c-o']);
+    expect(mock.childOrder('1')).toEqual(['c-b']);
+    expect(Array.from(mock.nodes.values()).some((n) => n.title === '手机目录')).toBe(false);
+    expect(Array.from(mock.nodes.values()).some((n) => n.title === '移动根下书签')).toBe(false);
+    expect(result.observed.tree.mf).toBeUndefined();
+    expect(result.observed.tree.mb).toBeUndefined();
+  });
+
+  it('本机有 mobile 根但用户关闭 syncMobile 时，不改动移动根也不重复创建同名 URL 书签', async () => {
+    const tree: ExtraNode[] = [
+      makeNode('0', '', {
+        children: [
+          makeNode('1', '书签栏', { folderType: 'bookmarks-bar', children: [] }),
+          makeNode('2', '其他书签', { folderType: 'other', children: [] }),
+          makeNode('3', '移动书签', { folderType: 'mobile', children: [makeNode('c-m', '原移动书签', { url: 'https://mob.example/' })] }),
+        ],
+      }),
+    ];
+    const mock = installMockBookmarks(tree);
+    const settings = makeSettings({ syncBar: true, syncOther: true, syncMobile: false });
+    const target: NodeMap = {
+      mbNew: makeSyncNode('mbNew', 'bookmark', 'root:mobile', '远端移动书签', '1', 'https://mob.example/'),
+    };
+    const result = await applyTreeToChrome(target, settings, 'scope-test-off');
+    expect(result.errors).toEqual([]);
+    expect(result.unappliedNodeIds).toEqual([]);
+    expect(mock.childOrder('3')).toEqual(['c-m']);
+    expect(Array.from(mock.nodes.values()).filter((n) => n.url === 'https://mob.example/')).toHaveLength(1);
+  });
+});

@@ -124,3 +124,28 @@ describe('engineHelpers 纯函数测试（无 chrome 全局副作用）', () => 
     expect(getChildren(verified, 'Rjia').map((n) => n.id).sort()).toEqual(['lExtra', 'r1'].sort());
   });
 });
+
+
+describe('buildVerifiedTree 对未在本机观测的根目录节点保留原样', () => {
+  it('preApply/postApply 只有本机启用根观测结果时，target 里的 root:mobile 子树不被当成删除或改写', () => {
+    const mobileFolder = folder('mf', 'root:mobile', '手机目录');
+    const mobileBm: SyncNode = {
+      id: 'mb',
+      kind: 'bookmark',
+      parentId: 'mf',
+      orderKey: 'm1',
+      title: '手机书签',
+      url: 'https://mobile.example/',
+      stamps: { title: stamp(), parent: stamp(), order: stamp(), url: stamp() },
+    };
+    const barFolder = folder('bf', 'root:bar', '栏目录');
+    const targetTree: NodeMap = { mf: mobileFolder, mb: mobileBm, bf: barFolder };
+    const preApply: NodeMap = { bf: barFolder };
+    const postApply: NodeMap = { bf: barFolder };
+    const verified = buildVerifiedTree(targetTree, preApply, postApply, []);
+    expect(verified.mf).toBeTruthy();
+    expect(verified.mb).toBeTruthy();
+    expect(verified.mb.parentId).toBe('mf');
+    expect(verified.bf).toBeTruthy();
+  });
+});

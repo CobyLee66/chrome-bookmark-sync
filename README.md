@@ -117,6 +117,7 @@ npm run build
    - 长期离线的客户端若期间也改过同一字段，旧冲突指纹命中已有 `resolutions` 记忆时默认自动复用解决决定。
 
 ### 5.2 可配置策略
+- 同步范围根目录（`syncBar` / `syncOther` / `syncMobile`）：分别对应「书签栏」「其他书签」「移动设备书签」（Chrome `folderType: 'mobile'` 的移动端书签根），**三项默认全部勾选**（至少保留一项勾选；已保存过偏好的配置文件保留其已保存选择）。本机没有可见的 `mobile` 根目录时，`syncMobile` 勾选不会把移动根数据写进其它根目录。
 - `conflictPolicy`：
   - `manual`（默认）：并发分歧人工确认。
   - `newest-wins`：并发分歧也直接按字段 Stamp 时间选较新一方，自动选边结果同样写入 `resolutions` 供所有账号继承。
@@ -213,6 +214,8 @@ npm run build
 | `npm run e2e:weiyun` | 无桥真实 Chrome 多 Profile 微云 MCP 全链路端到端测试（本地仿真微云） |
 | `npm run smoke:weiyun -- --help` | 查看真实微云 API 手动冒烟脚本用法 |
 | `npm run clear:weiyun -- --help` | 查看微云远端仓库清空脚本用法（默认预览，`--apply` 才移入微云回收站） |
+| `npm run pack:store` | 生成 Chrome Web Store 上传专用 zip（输出到 `release/`，去掉本地开发 `key` 字段并实测在 Chrome 加载） |
+| `npm run assets:store` | 重新生成商店宣传图片与真实界面截图到 `store/assets/`（纯虚拟演示数据） |
 | `npm run keys:init` | 可选：本地生成新的扩展公钥/私钥（私钥存 `keys/` 已被忽略） |
 
 测试说明：
@@ -241,9 +244,10 @@ $plain | npm run smoke:weiyun -- --token-stdin
 1. **修改时间来源**：`chrome.bookmarks` 不提供书签最后修改时间（只有创建时间和最近打开时间）。扩展通过事件与防抖 diff 记录观测到的变更时间，新建书签参考 `dateAdded`，逐字段维护 Stamp。单侧变更按基线差异判断，不依赖时钟；时间戳主要用于并发冲突的推荐与 `newest-wins`。
 2. **微云配额与限流**：微云 MCP 不提供剩余额度查询接口。遇到日额度耗尽（`117401`）会暂停自动同步并提示；授权失效（`117402`、`117407`）会提示重新获取 API Key；频率超限（`190054`）和网络异常会自动指数退避重试（最多 4 次）。
 3. **本地文件夹权限与目录限制**：需要 Chrome 授予目录读写权限；系统敏感目录无法通过 Chrome 目录选择器选作仓库（浏览器平台限制）。
-4. **手机端**：Android/iOS Chrome 不支持第三方扩展。手机端通过 Chrome 自带同步同步到某个电脑 Profile 的书签变化，可以被本扩展捕获并同步到其它账号。
+4. **手机端**：Android/iOS Chrome 不支持第三方扩展。手机端通过 Chrome 自带同步同步到某个电脑 Profile 的书签变化，可以被本扩展捕获并同步到其它账号。同步偏好里的「**移动设备书签**」（原“移动书签”，默认勾选）对应 Chrome 的移动端书签根目录（`folderType: 'mobile'`），存放手机/平板 Chrome 同步到电脑的书签；当某个本机 Chrome 配置文件中没有可见的移动设备书签根目录时，即使勾选该项也不会生效——仓库中属于移动根目录的数据仍原样保留在仓库中，不会被误写进「其他书签」或触发本机误删除。
 5. **特殊协议书签**：`chrome://` 等浏览器限制 URL 若被 Chrome 写入接口拒绝，会单独列在报告的 `applyErrors` 中，不影响其它书签，也不会被误当作远端删除推回仓库。
-6. **Chrome 双永久根与系统保护项**：Chrome 159 在开启账号同步时内部同时存在本地永久根（`syncing:false`）与账号永久根（`syncing:true`）。扩展优先选择 `syncing:true` 的账号根作为 `bookmarks-bar`/`other` 主根，额外可见同类型根的子项也会被观测并在写入时归拢到主根，不会把某个 `bookmarks-bar` 根误识别为移动书签根；含 `unmodifiable`/`managed` 子项的目录为保护系统项会跳过自动强排。首次接入智能合并按时间戳较新侧处理同名同 URL 书签的标题差异（初始合并没有共同基线，属于 LWW 自动合并）；接入完成后的常规同步对双方相对基线的并发修改仍按第 5 节规则弹冲突。
+6. **Chrome 双永久根与系统保护项**：Chrome 159 在开启账号同步时内部同时存在本地永久根（`syncing:false`）与账号永久根（`syncing:true`）。扩展优先选择 `syncing:true` 的账号根作为 `bookmarks-bar`/`other` 主根，额外可见同类型根的子项也会被观测并在写入时归拢到主根，不会把某个 `bookmarks-bar` 根误识别为移动设备书签根；含 `unmodifiable`/`managed` 子项的目录为保护系统项会跳过自动强排。首次接入智能合并按时间戳较新侧处理同名同 URL 书签的标题差异（初始合并没有共同基线，属于 LWW 自动合并）；接入完成后的常规同步对双方相对基线的并发修改仍按第 5 节规则弹冲突。
+7. **书签图标（favicon）不随书签同步**：Chrome 的书签数据（`chrome.bookmarks` API）**不包含图标字段**，图标由 Chrome 单独保存在当前 Profile 的内部 Favicon 数据库（`User Data/<配置文件>/Favicons`）中，并主要在**实际访问该网页**时从网页 `<link rel="icon">` 或 `/favicon.ico` 抓取缓存。因此删除后重新导入 HTML（包括 Chrome 自带导出带 `ICON` 属性的 HTML）或通过本扩展写入书签后，书签管理器/书签栏初期会显示默认灰色地球图标，**用 Chrome 打开访问一次对应网站后图标会自动恢复**。浏览器目前没有提供任何扩展 API 允许把图片直接写入原生书签的 Favicon 缓存（`chrome.favicon` 只读供扩展界面使用），所以本扩展无法直接把图标同步到原生书签栏图标位。
 
 ---
 
@@ -253,5 +257,15 @@ $plain | npm run smoke:weiyun -- --token-stdin
 packages/shared/   纯 TS 核心：SHA-256/canonical JSON、三方合并、DAG、本地 diff、安全写入计划、备份、微云上传哈希协议
 extension/         MV3 扩展源码：后台同步引擎、IndexedDB 存储、File System Access 本地仓库、纯 TS 微云 MCP 客户端（fetch + DNR）、React 界面
 e2e/               微云 MCP 仿真服务、多 Profile Chrome 测试工具、目录选择 UI 自动化脚本与三套真实 Chrome 端到端测试
-scripts/           扩展公钥与图标生成工具、真实微云 API 冒烟脚本、微云远端仓库清空脚本
+scripts/           扩展公钥与图标生成工具、真实微云 API 冒烟脚本、微云远端仓库清空脚本、商店打包与宣传素材脚本
+store/             Chrome 应用商店上架材料：各标签页填写指南、可直接粘贴的纯文本字段（store/fields/）与图片素材（store/assets/）
+docs/              GitHub Pages 静态页：项目主页（docs/index.html）与隐私权政策网页（docs/privacy/index.html）
 ```
+
+---
+
+## 11. Chrome 应用商店发布与隐私权政策
+
+- 完整上架流程、开发者注册费用与验证要求、各标签页填写说明、权限理由、测试说明、审核时间与被拒应对、版本更新步骤，全部整理在 **[`store/PUBLISH-GUIDE.md`](store/PUBLISH-GUIDE.md)**。
+- 打包上传商店：执行 `npm run build && npm run pack:store`，上传 `release/chrome-bookmark-sync-store-v<version>.zip`（每次递增 `manifest.json` 的 `version`）。商店 zip 会移除本地开发固定 ID 用的 `key`，商店为所有安装者统一分配同一个官方扩展 ID。
+- 隐私权政策公开地址（GitHub Pages）：`https://cobylee66.github.io/chrome-bookmark-sync/privacy/`（源文件 `docs/privacy/index.html`，同内容 Markdown 见根目录 [`PRIVACY.md`](PRIVACY.md)）。

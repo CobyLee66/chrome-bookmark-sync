@@ -1,5 +1,5 @@
 import type { MappingState, NodeMap, RootIdMap, StampFactory, VirtualRootId } from '@bookmark-sync/shared/types';
-import { getChildren, isVirtualRoot, normalizeUrl } from '@bookmark-sync/shared/tree';
+import { filterTreeToVirtualRoots, getChildren, isVirtualRoot, normalizeUrl } from '@bookmark-sync/shared/tree';
 import { buildObservedState } from '@bookmark-sync/shared/localDiff';
 import type { ObservedState, EventHint } from '@bookmark-sync/shared/localDiff';
 import { planApply } from '@bookmark-sync/shared/applyPlan';
@@ -904,6 +904,9 @@ export async function applyTreeToChrome(
   const preEnv = await readChromeEnv();
   const rootIds = preEnv.rootIds;
   const chromeTree = preEnv.chromeTree;
+  const preDetection = locateRoots(chromeTree);
+  const localEnabledRoots = enabledRootsForSettings(settings, preDetection.mobilePresent);
+  const scopedTarget = filterTreeToVirtualRoots(target, localEnabledRoots);
   const stampFactoryPre = await nextStampFactory(settings.clientId);
 
   let preObserved: ObservedState | null = null;
@@ -933,14 +936,14 @@ export async function applyTreeToChrome(
 
   const currentFlat = flattenChromeTree(chromeTree);
   const plan = planApply({
-    target,
+    target: scopedTarget,
     currentFlat,
     rootIds,
     mapping: preObserved ? preObserved.mapping : { byChromeId: {}, byNodeId: {} },
   });
 
   const ctx = createInitialExecCtx(
-    target,
+    scopedTarget,
     rootIds,
     currentFlat,
     plan.adoptedMapping,
@@ -975,12 +978,7 @@ export async function applyTreeToChrome(
     }
   }
 
-  const preDetection = locateRoots(chromeTree);
-  await alignAppliedOrderInChrome(
-    ctx,
-    enabledRootsForSettings(settings, preDetection.mobilePresent),
-    rootIds,
-  );
+  await alignAppliedOrderInChrome(ctx, localEnabledRoots, rootIds);
 
   await kvSet('mapping-checkpoint', null).catch(() => {});
 
@@ -989,7 +987,7 @@ export async function applyTreeToChrome(
   const latestTree = postEnv.chromeTree;
   const postDetection = locateRoots(latestTree);
   const validChromeIds = collectValidMappingChromeIds(latestTree, latestRootIds);
-  const cleanMapping = buildCleanMapping(target, ctx.nodeToChrome, validChromeIds);
+  const cleanMapping = buildCleanMapping(scopedTarget, ctx.nodeToChrome, validChromeIds);
 
   const verifyStampFactory = await nextStampFactory(settings.clientId);
   const built = buildObservedState({
@@ -997,7 +995,7 @@ export async function applyTreeToChrome(
     rootIds: latestRootIds,
     enabledRoots: enabledRootsForSettings(settings, postDetection.mobilePresent),
     extraRootIds: collectExtraRootIds(latestTree, latestRootIds),
-    previous: { tree: target, mapping: cleanMapping },
+    previous: { tree: scopedTarget, mapping: cleanMapping },
     eventHints: [],
     now: Date.now(),
     stampFactory: verifyStampFactory,
@@ -1016,9 +1014,9 @@ export async function applyTreeToChrome(
   verified.mapping = { byChromeId: cleanByChrome, byNodeId: cleanByNode };
 
   const unappliedNodeIds: string[] = [];
-  const targetKeys = Object.keys(target);
+  const targetKeys = Object.keys(scopedTarget);
   for (const id of targetKeys) {
-    const t = target[id];
+    const t = scopedTarget[id];
     const v = verified.tree[id];
     if (!v || v.title !== t.title || (v.url ?? '') !== (t.url ?? '') || v.parentId !== t.parentId) {
       unappliedNodeIds.push(id);

@@ -196,7 +196,7 @@ describe('backup 导出与解析', () => {
     expect(html).toContain('<DL><p>');
     expect(html).toContain('PERSONAL_TOOLBAR_FOLDER="true"');
     expect(html).toContain('其他书签');
-    expect(html).toContain('移动书签');
+    expect(html).toContain('移动设备书签');
     expect(html).toContain('ADD_DATE="1700000000"');
     expect(html).toContain('HREF="https://example.com/?a=1&amp;b=2"');
     expect(html).toContain('标题 &lt;A&gt; &amp; &quot;B&quot;');

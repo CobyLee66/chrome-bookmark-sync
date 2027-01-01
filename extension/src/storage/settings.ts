@@ -72,7 +72,7 @@ export function defaultSettings(): Settings {
     weiyunBinding: null,
     syncBar: true,
     syncOther: true,
-    syncMobile: false,
+    syncMobile: true,
     autoSync: true,
     autoPushDebounceSeconds: 5,
     pullIntervalMinutes: 1,

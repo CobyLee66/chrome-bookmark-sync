@@ -14,11 +14,36 @@ export const VIRTUAL_ROOT_SET: ReadonlySet<string> = new Set<string>(VIRTUAL_ROO
 const VIRTUAL_ROOT_TITLES: Record<string, string> = {
   'root:bar': '书签栏',
   'root:other': '其他书签',
-  'root:mobile': '移动书签',
+  'root:mobile': '移动设备书签',
 };
 
 export function isVirtualRoot(id: string): boolean {
   return VIRTUAL_ROOT_SET.has(id);
+}
+
+export function filterTreeToVirtualRoots(tree: NodeMap, enabledRoots: readonly VirtualRootId[]): NodeMap {
+  const enabled = new Set<string>(enabledRoots);
+  const out: NodeMap = {};
+  for (const id of Object.keys(tree)) {
+    const n = tree[id];
+    if (!n || isVirtualRoot(id)) continue;
+    let cur: string | undefined = n.parentId;
+    const seen = new Set<string>([id]);
+    let vr: string | null = null;
+    while (cur) {
+      if (isVirtualRoot(cur)) {
+        vr = cur;
+        break;
+      }
+      if (seen.has(cur)) break;
+      seen.add(cur);
+      const p: SyncNode | undefined = tree[cur];
+      if (!p || p.kind !== 'folder') break;
+      cur = p.parentId;
+    }
+    if (vr && enabled.has(vr)) out[id] = cloneNode(n);
+  }
+  return out;
 }
 
 export function virtualRootTitle(id: string): string {

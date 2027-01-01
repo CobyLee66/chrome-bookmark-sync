@@ -1,0 +1,30 @@
+SUMMARY FOR REVIEWERS
+This extension is a standalone client for bookmark synchronization between multiple Chrome profiles (Google accounts). It has NO developer-operated backend server, NO account system, NO paid features and NO in-app purchases. All core features (3-way merge, single-side deletion propagation, conflict UI, version history, rollback and local backups) can be tested completely and free of charge using the "Local folder" repository mode, which requires NO third-party credentials and NO external programs.
+
+OPTION A: FULL CORE FUNCTIONALITY TEST (Local folder mode — no credentials required)
+Note: Chrome bookmarks belong to a Chrome profile, so to test multi-profile sync please use two Chrome profiles on the same computer (in normal Chrome: profile avatar icon -> Add new profile; or open two Chrome windows with different profiles).
+
+1. On Profile 1, open the extension details page (chrome://extensions -> Details of this extension) and click "Extension options" (扩展程序选项), or click the toolbar icon and choose "设置与历史" (Settings & History).
+2. Go to section "仓库配置" (Repository settings), keep "本地文件夹仓库" (Local folder repository) selected, and click "选择本地仓库文件夹" (Select local repository folder). Choose or create a normal empty folder on your disk (e.g. a new folder named BookmarkSyncTest in your Documents or D:\ root; do not use a system Temp folder) and click "Select Folder". If Chrome shows a permission prompt asking to allow editing files, click Allow. Click "选择本地仓库文件夹" again if needed after the picker closes — the page will show the folder bound and permission granted.
+3. Create a test bookmark and folder in Profile 1's bookmark bar (or via chrome://bookmarks). Click "立即同步" (Sync now) on the options page. On an empty local repository, Profile 1 pushes its bookmarks as the initial version.
+4. On Profile 2 (also with this extension installed from the store, default state), open the extension options page, choose the SAME local folder in "选择本地仓库文件夹", and click "立即同步". Because Profile 2's bookmarks are empty, it automatically pulls the bookmarks from the shared folder (status message: pulled / applied remote bookmarks).
+5. Deletion propagation test (common baseline 3-way merge):
+   - On Profile 2, delete one of the synced bookmarks (in chrome://bookmarks or the bookmark bar) and click "立即同步" on Profile 2.
+   - On Profile 1, click "立即同步". Verify that the same bookmark is removed automatically from Profile 1 without any conflict, while its parent folder and sibling order remain intact.
+6. Concurrent edit conflict test (manual conflict resolution and inheritance):
+   - Pick a bookmark synced on both profiles. On Profile 1 rename its title to "TitleFromA" and on Profile 2 rename the same bookmark's title to "TitleFromB".
+   - Click "立即同步" on Profile 1 (pushes A's rename). Then click "立即同步" on Profile 2 (enters conflict state and shows badge/conflict banner).
+   - Click "去处理冲突" (Go to conflicts) / open conflicts.html. Inspect the 3-way comparison cards (Base / Local 本机 / Remote 远端), select "采用本机版本" or "采用远端版本" or use "自定义编辑" (Custom edit) to enter a unified title, then click "提交解决方案并同步" (Submit resolutions and sync).
+   - Click "立即同步" on Profile 1 again. Verify both profiles now have the resolved title and no repeated conflict appears. A merge commit with resolutions is written to the shared folder's commits/ directory.
+7. Backup & rollback test:
+   - Open "备份与恢复" (Backup & Restore) in options: click "下载当前书签 HTML" (Download HTML backup) to get an importable HTML bookmark file, or click "导出 HTML" on any listed automatic backup entry. Use "提交历史" (Commit history) -> "回滚到此版本" (Rollback to this version) to restore an earlier version as a new commit.
+
+OPTION B: TENCENT WEIYUN MODE (optional cloud backend)
+Weiyun is Tencent's third-party cloud storage service, not operated by the extension developer. We do NOT bundle a shared test API key in this form because an API key grants full read/write access to a personal Weiyun cloud drive, and publishing/sharing a personal token is insecure.
+- Reviewers who wish to test Weiyun mode may obtain their own temporary test API key by signing in with their own QQ or WeChat account at the official Weiyun page: https://www.weiyun.com/act/openclaw . Paste it in options -> "腾讯微云仓库" (Tencent Weiyun repository), keep cloud directory "BookmarkSync" (or any test directory name), and click "绑定并启用微云仓库" (Bind and enable Weiyun repository). Once bound, the sync/conflict behavior is identical to Option A above.
+
+TECHNICAL NOTES FOR REVIEW VERIFICATION
+- No content scripts: inspect manifest.json in the package — there is no "content_scripts" entry. The extension never injects code into websites.
+- Network requests: you can open chrome://extensions -> Service worker (inspect views) -> Network tab to verify the extension only makes fetch requests to the configured repository backend (for Weiyun mode: https://www.weiyun.com/api/v3/mcpserver and download/upload URLs returned by Weiyun's API). In Local folder mode it makes NO network requests at all.
+- declarativeNetRequest usage: session rules (not persistent static/dynamic rules) are created only around a Weiyun file download to attach Weiyun's temporary download Cookie, with an anchored regexFilter matching only that exact URL, and are removed in a finally block immediately after fetch completes. You can inspect live session rules via chrome.declarativeNetRequest.getSessionRules() while idle to confirm 0 leftover rules remain.
+- Remote code: all JS/CSS/HTML files are bundled inside the ZIP. No eval, new Function, remote script tags or remote code loading is used. Downloaded files are JSON snapshot/commit data parsed as data only.

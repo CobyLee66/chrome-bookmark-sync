@@ -1,0 +1,1 @@
+Sync Chrome bookmarks between multiple Chrome profiles (Google accounts) using either a user-chosen local folder or the user's own Tencent Weiyun cloud folder, with Git-style version history, 3-way merge and conflict resolution.

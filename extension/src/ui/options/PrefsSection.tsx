@@ -98,7 +98,7 @@ export function PrefsSection(props: {
     setError(null);
     setDetectNotice(null);
     if (!form.syncBar && !form.syncOther && !form.syncMobile) {
-      setError('请至少勾选一个同步范围（书签栏、其他书签或移动书签）。');
+      setError('请至少勾选一个同步范围（书签栏、其他书签或移动设备书签）。');
       return;
     }
     const debounce = Number(form.autoPushDebounceSeconds);
@@ -207,7 +207,7 @@ export function PrefsSection(props: {
 
       <Field
         label="同步范围"
-        hint="勾选需要参与同步的书签根目录，至少保留一个。托管（企业策略）目录不会被写入。"
+        hint="勾选需要参与同步的书签根目录，至少保留一个。「移动设备书签」指 Chrome 的移动端书签根目录（手机/平板 Chrome 同步到电脑的书签），默认勾选；本机没有可见的移动设备书签根目录时即使勾选也不会生效，也不会写入其它目录。托管（企业策略）目录不会被写入。"
       >
         <div className="form-grid-2" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
           <label className={`checkbox-card${form.syncBar ? ' checked' : ''}`}>
@@ -232,7 +232,7 @@ export function PrefsSection(props: {
               checked={form.syncMobile}
               onChange={(e) => update('syncMobile', e.target.checked)}
             />
-            <span>移动书签</span>
+            <span>移动设备书签</span>
           </label>
         </div>
       </Field>

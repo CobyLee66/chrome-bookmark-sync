@@ -169,4 +169,23 @@ describe('settings.ts profileLabel 自动获取与自定义标记', () => {
     const afterRecover = await mod.loadSettings(true);
     expect(afterRecover.profileLabel).toBe('recover@gmail.com');
   });
+
+  it('移动设备书签（syncMobile）默认勾选为 true，已有明确 false 设置时尊重原值', async () => {
+    const mock = createMockChrome('mobile-default@gmail.com');
+    vi.stubGlobal('chrome', mock);
+    const mod = await import('./settings');
+    expect(mod.defaultSettings().syncMobile).toBe(true);
+    expect(mod.enabledRootsFromSettings(mod.defaultSettings())).toEqual([
+      'root:bar',
+      'root:other',
+      'root:mobile',
+    ]);
+    const fresh = await mod.loadSettings();
+    expect(fresh.syncMobile).toBe(true);
+
+    await mod.updateSettings({ syncMobile: false });
+    const explicitOff = await mod.loadSettings(true);
+    expect(explicitOff.syncMobile).toBe(false);
+    expect(mod.enabledRootsFromSettings(explicitOff)).toEqual(['root:bar', 'root:other']);
+  });
 });
