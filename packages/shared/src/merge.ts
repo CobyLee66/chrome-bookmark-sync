@@ -18,6 +18,7 @@ import { canonicalJson, sha256Hex } from './canonical';
 import { compareStamp, maxStamp } from './stamp';
 import type { StampFactory } from './types';
 import {
+  assignOrderKeys,
   cloneNode,
   cloneStamp,
   cloneTree,
@@ -285,6 +286,175 @@ function repairTreeHealthLocal(tree: NodeMap, base: NodeMap, stampFactory?: Stam
         n.stamps.order = stampFactory();
       }
     }
+  }
+}
+
+export function mergeSiblingOrder(
+  baseIds: string[],
+  oursIds: string[],
+  theirsIds: string[],
+  result: NodeMap,
+  parentId: string,
+): string[] {
+  const inSet = new Set<string>();
+  for (const id of Object.keys(result)) {
+    const n = result[id];
+    if (n && n.parentId === parentId && id !== parentId) inSet.add(id);
+  }
+  if (inSet.size === 0) return [];
+  if (inSet.size === 1) return Array.from(inSet);
+
+  const filterSeq = (seq: string[]): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const id of seq) {
+      if (inSet.has(id) && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out;
+  };
+  const bSeq = filterSeq(baseIds);
+  const oSeq = filterSeq(oursIds);
+  const tSeq = filterSeq(theirsIds);
+
+  const n = inSet.size;
+  if (oSeq.length === n && tSeq.length === n) {
+    let sameOT = true;
+    for (let i = 0; i < n; i++) {
+      if (oSeq[i] !== tSeq[i]) {
+        sameOT = false;
+        break;
+      }
+    }
+    if (sameOT) return oSeq;
+  }
+
+  const ids = Array.from(inSet).sort();
+  const idxOf = new Map<string, number>();
+  for (let i = 0; i < n; i++) idxOf.set(ids[i], i);
+
+  const bPos = new Int32Array(n).fill(-1);
+  const oPos = new Int32Array(n).fill(-1);
+  const tPos = new Int32Array(n).fill(-1);
+  for (let i = 0; i < bSeq.length; i++) bPos[idxOf.get(bSeq[i])!] = i;
+  for (let i = 0; i < oSeq.length; i++) oPos[idxOf.get(oSeq[i])!] = i;
+  for (let i = 0; i < tSeq.length; i++) tPos[idxOf.get(tSeq[i])!] = i;
+
+  const prio = new Float64Array(n);
+  const orderStamps: Stamp[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const bp = bPos[i];
+    const op = oPos[i];
+    const tp = tPos[i];
+    const cnt = (bp >= 0 ? 1 : 0) + (op >= 0 ? 1 : 0) + (tp >= 0 ? 1 : 0);
+    prio[i] = cnt > 0 ? ((bp >= 0 ? bp : 0) + (op >= 0 ? op : 0) + (tp >= 0 ? tp : 0)) / cnt : i;
+    orderStamps[i] = result[ids[i]]?.stamps?.order ?? { wall: 0, seq: 0, clientId: '' };
+  }
+
+  const adj: number[][] = Array.from({ length: n }, () => []);
+  const indeg = new Int32Array(n);
+  const dirOf = (pos: Int32Array, i: number, j: number): number => {
+    const pi = pos[i];
+    const pj = pos[j];
+    if (pi < 0 || pj < 0) return 0;
+    return pi < pj ? 1 : pi > pj ? -1 : 0;
+  };
+
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const dO = dirOf(oPos, i, j);
+      const dT = dirOf(tPos, i, j);
+      const dB = dirOf(bPos, i, j);
+      let dir: number;
+      if (dO !== 0 && dT !== 0) {
+        if (dO === dT) dir = dO;
+        else if (dB !== 0) dir = dO !== dB ? dO : dT;
+        else {
+          const cmp = compareStamp(orderStamps[i], orderStamps[j]);
+          dir = cmp > 0 ? 1 : cmp < 0 ? -1 : i < j ? 1 : -1;
+        }
+      } else if (dO !== 0) dir = dO;
+      else if (dT !== 0) dir = dT;
+      else dir = dB !== 0 ? dB : i < j ? 1 : -1;
+
+      if (dir === 1) {
+        adj[i].push(j);
+        indeg[j]++;
+      } else {
+        adj[j].push(i);
+        indeg[i]++;
+      }
+    }
+  }
+
+  const used = new Uint8Array(n);
+  const out: string[] = new Array(n);
+  for (let step = 0; step < n; step++) {
+    let best = -1;
+    for (let k = 0; k < n; k++) {
+      if (used[k] || indeg[k] !== 0) continue;
+      if (best === -1 || prio[k] < prio[best] || (prio[k] === prio[best] && k < best)) best = k;
+    }
+    if (best === -1) {
+      for (let k = 0; k < n; k++) {
+        if (used[k]) continue;
+        if (best === -1 || prio[k] < prio[best] || (prio[k] === prio[best] && k < best)) best = k;
+      }
+    }
+    used[best] = 1;
+    out[step] = ids[best];
+    for (const nb of adj[best]) indeg[nb]--;
+  }
+  return out;
+}
+
+function orderedChildIdsByParent(tree: NodeMap): Map<string, string[]> {
+  const grouped = new Map<string, SyncNode[]>();
+  for (const id of Object.keys(tree)) {
+    const n = tree[id];
+    if (!n) continue;
+    let arr = grouped.get(n.parentId);
+    if (!arr) {
+      arr = [];
+      grouped.set(n.parentId, arr);
+    }
+    arr.push(n);
+  }
+  const out = new Map<string, string[]>();
+  for (const [pid, arr] of grouped) {
+    arr.sort((a, b) => {
+      if (a.orderKey < b.orderKey) return -1;
+      if (a.orderKey > b.orderKey) return 1;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+    out.set(pid, arr.map((n) => n.id));
+  }
+  return out;
+}
+
+function normalizeTreeSiblingOrderKeys(
+  tree: NodeMap,
+  base: NodeMap,
+  ours: NodeMap,
+  theirs: NodeMap,
+): void {
+  const bMap = orderedChildIdsByParent(base);
+  const oMap = orderedChildIdsByParent(ours);
+  const tMap = orderedChildIdsByParent(theirs);
+  const parents: string[] = [...VIRTUAL_ROOTS];
+  for (const id of Object.keys(tree)) {
+    const n = tree[id];
+    if (n && n.kind === 'folder' && !isVirtualRoot(id)) parents.push(id);
+  }
+  for (const p of parents) {
+    const orderedIds = mergeSiblingOrder(bMap.get(p) ?? [], oMap.get(p) ?? [], tMap.get(p) ?? [], tree, p);
+    if (orderedIds.length === 0) continue;
+    const prevKeys: Record<string, string> = {};
+    for (const id of orderedIds) prevKeys[id] = tree[id].orderKey;
+    const nextKeys = assignOrderKeys(orderedIds, prevKeys);
+    for (const id of orderedIds) tree[id].orderKey = nextKeys[id];
   }
 }
 
@@ -795,6 +965,8 @@ export function merge(
     repairTreeHealthLocal(result, bTree);
   }
 
+  normalizeTreeSiblingOrderKeys(result, bTree, oTree, tTree);
+
   remaining.sort((a, b) => (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const stats: CommitStats = compareTreesForStats(base, result);
 
@@ -899,6 +1071,7 @@ export function finalizeWithDecisions(input: {
   }
 
   repairTreeHealthLocal(tree, base, input.stampFactory);
+  normalizeTreeSiblingOrderKeys(tree, base, tree, tree);
 
   const now = Date.now();
   const combined: ResolutionRecord[] = [];

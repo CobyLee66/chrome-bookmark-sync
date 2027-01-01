@@ -168,7 +168,7 @@ export function HistorySection(props: {
                     </button>
                     <button
                       type="button"
-                      className="btn btn-sm btn-danger-outline"
+                      className="btn btn-sm btn-danger"
                       disabled={rollingId !== null}
                       onClick={() => void handleRollback(item)}
                     >

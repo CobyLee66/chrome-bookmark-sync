@@ -66,6 +66,7 @@ import type {
   ViewState,
 } from '../protocol';
 import {
+  buildRemoteWinsOnboardingTarget,
   buildSmartAlignment,
   buildVerifiedTree,
   collectLocalDeletionStamps,
@@ -1179,6 +1180,7 @@ async function resolveSmartSession(
   const describe = await cached.ensureReady();
   const remote = await loadRemoteState(cached, settings, [...fin.resolutions, ...userRecords]);
   const commitResolutions = dedupeResolutions([...fin.resolutions, ...userRecords]);
+  const pushStats = compareTreesForStats(remote.remoteMergedTree, verified);
   return pushResolvedTree({
     cached,
     settings,
@@ -1187,8 +1189,9 @@ async function resolveSmartSession(
     parentCandidates: [...session.remoteTips, ...remote.remoteTips],
     remote,
     previousBaseCommits: [],
-    message: statsMessage('resolve', compareTreesForStats(session.syntheticBase, verified)),
+    message: statsMessage('resolve', pushStats),
     resolutions: commitResolutions,
+    stats: pushStats,
     applyErrors: applyRes.errors,
     warnings: applyRes.warnings,
     startedAt,
@@ -1531,6 +1534,7 @@ async function pushTreeNow(
   applyErrors: Array<{ nodeId: string; op: string; message: string }>,
   warnings: string[],
   startedAt: number,
+  stats?: CommitStats,
 ): Promise<SyncReport> {
   return pushResolvedTree({
     cached,
@@ -1542,6 +1546,7 @@ async function pushTreeNow(
     previousBaseCommits,
     message,
     resolutions,
+    stats: stats ?? compareTreesForStats(remote.remoteMergedTree, tree),
     applyErrors,
     warnings,
     startedAt,
@@ -1600,6 +1605,7 @@ async function runOnboardingInternal(mode: OnboardingMode): Promise<SyncReport> 
       );
     }
     if (mode === 'local-wins') {
+      await backupTreeQuietly(obs.observed.tree, '首次接入：以本机为准覆盖远端前备份本机书签');
       const target = ensureValidParents(obs.observed.tree);
       return pushTreeNow(
         cached,
@@ -1634,13 +1640,14 @@ async function runOnboardingRemoteWins(
   remote: RemoteState,
   startedAt: number,
 ): Promise<SyncReport> {
+  const target = buildRemoteWinsOnboardingTarget(remote.remoteMergedTree, observed.tree);
   const applyRes = await applyTreeToChrome(
-    remote.remoteMergedTree,
+    target,
     settings,
-    '首次接入：以远端为主应用书签',
+    '首次接入：以远端为主应用书签并保留本机额外项',
   );
   const verified = buildVerifiedTree(
-    remote.remoteMergedTree,
+    target,
     observed.tree,
     applyRes.observed.tree,
     applyRes.unappliedNodeIds,
@@ -1713,6 +1720,7 @@ async function runOnboardingSmartMerge(
     applyRes.observed.tree,
     applyRes.unappliedNodeIds,
   );
+  const pushStats = compareTreesForStats(remote.remoteMergedTree, verified);
   return pushTreeNow(
     cached,
     settings,
@@ -1721,11 +1729,12 @@ async function runOnboardingSmartMerge(
     remote.remoteTips,
     [],
     remote,
-    statsMessage('smart-merge', m.stats),
+    statsMessage('smart-merge', pushStats),
     dedupeResolutions([...remote.foldAutoRes, ...m.resolutions]),
     applyRes.errors,
     applyRes.warnings,
     startedAt,
+    pushStats,
   );
 }
 

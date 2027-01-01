@@ -9,7 +9,9 @@ import type {
 import type { EventHint, ObservedState } from '@bookmark-sync/shared/localDiff';
 
 const DB_NAME = 'bookmark-sync-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
+const REQUIRED_STORES = ['kv', 'journal', 'commits', 'snapshots', 'resolutions', 'backups'] as const;
+const OPEN_DB_TIMEOUT_MS = 10000;
 
 export interface BranchState {
   localBaseTree: NodeMap;
@@ -83,11 +85,22 @@ export const DEFAULT_META: MetaState = {
 };
 
 let dbPromise: Promise<IDBDatabase> | null = null;
+let openedDb: IDBDatabase | null = null;
 
-function openDb(): Promise<IDBDatabase> {
-  if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+function missingRequiredStores(db: IDBDatabase): string[] {
+  return REQUIRED_STORES.filter((name) => !db.objectStoreNames.contains(name));
+}
+
+function openDatabaseOnce(version: number): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const req = indexedDB.open(DB_NAME, version);
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`打开 IndexedDB 超时（版本 ${version}，可能被其它标签页阻塞）`));
+    }, OPEN_DB_TIMEOUT_MS);
+
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
@@ -100,18 +113,63 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains('backups')) db.createObjectStore('backups');
     };
     req.onsuccess = () => {
-      req.result.onversionchange = () => {
-        req.result.close();
-        dbPromise = null;
+      const db = req.result;
+      if (settled) {
+        db.close();
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      db.onversionchange = () => {
+        db.close();
+        if (openedDb === db) {
+          openedDb = null;
+          dbPromise = null;
+        }
       };
-      resolve(req.result);
+      db.onclose = () => {
+        if (openedDb === db) {
+          openedDb = null;
+          dbPromise = null;
+        }
+      };
+      resolve(db);
     };
     req.onerror = () => {
-      dbPromise = null;
-      reject(req.error ?? new Error('打开 IndexedDB 失败'));
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(req.error ?? new Error(`打开 IndexedDB 失败（版本 ${version}）`));
+    };
+    req.onblocked = () => {
+      // 等待旧连接关闭；超过 OPEN_DB_TIMEOUT_MS 由计时器拒绝
     };
   });
-  return dbPromise;
+}
+
+async function openDbInternal(version: number, retriesLeft: number): Promise<IDBDatabase> {
+  const db = await openDatabaseOnce(version);
+  const missing = missingRequiredStores(db);
+  if (missing.length === 0) {
+    openedDb = db;
+    return db;
+  }
+  const nextVersion = Math.max(version + 1, db.version + 1);
+  db.close();
+  if (retriesLeft <= 0) {
+    throw new Error(`IndexedDB 缺少必需的对象存储（${missing.join(', ')}），自动修复失败`);
+  }
+  return openDbInternal(nextVersion, retriesLeft - 1);
+}
+
+function openDb(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+  const p = openDbInternal(DB_VERSION, 1);
+  dbPromise = p;
+  p.catch(() => {
+    if (dbPromise === p) dbPromise = null;
+  });
+  return p;
 }
 
 function reqToPromise<T>(req: IDBRequest<T>): Promise<T> {
@@ -366,25 +424,35 @@ export async function getAllResolutions(): Promise<ResolutionRecord[]> {
 }
 
 export async function putBackup(backup: BackupEntry): Promise<void> {
-  const db = await openDb();
-  const tx = db.transaction('backups', 'readwrite');
-  tx.objectStore('backups').put(backup, backup.id);
-  await txDone(tx);
-  const all = await listBackups();
-  if (all.length > 20) {
-    const toDelete = all.slice(20).map((b) => b.id);
-    const tx2 = db.transaction('backups', 'readwrite');
-    const s2 = tx2.objectStore('backups');
-    for (const id of toDelete) s2.delete(id);
-    await txDone(tx2);
+  try {
+    const db = await openDb();
+    const tx = db.transaction('backups', 'readwrite');
+    tx.objectStore('backups').put(backup, backup.id);
+    await txDone(tx);
+    const all = await listBackups();
+    if (all.length > 20) {
+      const toDelete = all.slice(20).map((b) => b.id);
+      const tx2 = db.transaction('backups', 'readwrite');
+      const s2 = tx2.objectStore('backups');
+      for (const id of toDelete) s2.delete(id);
+      await txDone(tx2);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`保存本地自动备份失败（${backup.reason || backup.id}）：${msg}`);
   }
 }
 
 export async function listBackups(): Promise<BackupEntry[]> {
-  const db = await openDb();
-  const tx = db.transaction('backups', 'readonly');
-  const all = (await reqToPromise(tx.objectStore('backups').getAll())) as BackupEntry[];
-  return all.sort((a, b) => b.createdAt - a.createdAt);
+  try {
+    const db = await openDb();
+    const tx = db.transaction('backups', 'readonly');
+    const all = (await reqToPromise(tx.objectStore('backups').getAll())) as BackupEntry[];
+    return all.sort((a, b) => b.createdAt - a.createdAt);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`读取本地自动备份列表失败：${msg}`);
+  }
 }
 
 export async function getBackup(id: string): Promise<BackupEntry | undefined> {

@@ -313,3 +313,213 @@ describe('applyLocalObservationToBranch', () => {
     expect(branchTree).toEqual(branchSnapshot);
   });
 });
+
+
+describe('buildObservedState extraRootIds', () => {
+  const twoBarTree: ChromeNodeLike[] = [
+    {
+      id: '0',
+      title: '',
+      children: [
+        {
+          id: '1',
+          title: '本地书签栏',
+          folderType: 'bookmarks-bar',
+          syncing: false,
+          children: [
+            { id: 'c-b', title: 'B', url: 'https://b.example/', index: 0 },
+            {
+              id: 'c-f',
+              title: '额外根文件夹',
+              index: 1,
+              children: [{ id: 'c-b2', title: 'B2', url: 'https://b2.example/', index: 0 }],
+            },
+          ],
+        },
+        {
+          id: '101',
+          title: '账号书签栏',
+          folderType: 'bookmarks-bar',
+          syncing: true,
+          children: [
+            { id: 'c-a', title: 'A', url: 'https://a.example/', index: 1 },
+            { id: 'c-a2', title: 'A2', url: 'https://a2.example/', index: 0 },
+          ],
+        },
+        {
+          id: '2',
+          title: '其他书签',
+          folderType: 'other',
+          children: [{ id: 'c-o', title: 'O', url: 'https://o.example/', index: 0 }],
+        },
+      ],
+    },
+  ];
+
+  it('显式传 extraRootIds 时把额外根子树并入对应虚拟根，且不把真实根本身采集为节点', () => {
+    const ids: RootIdMap = { 'root:bar': '101', 'root:other': '2', 'root:mobile': '2' };
+    const { state } = buildObservedState({
+      chromeTree: twoBarTree,
+      rootIds: ids,
+      enabledRoots: ['root:bar'],
+      extraRootIds: { 'root:bar': ['1'] },
+      previous: null,
+      now: 5000,
+      stampFactory: createStampFactory('dev'),
+    });
+
+    expect(state.mapping.byChromeId['1']).toBeUndefined();
+    expect(state.mapping.byChromeId['101']).toBeUndefined();
+    expect('1' in state.tree).toBe(false);
+    expect('101' in state.tree).toBe(false);
+
+    const byTitle = (t: string) => Object.values(state.tree).find((n) => n.title === t)!;
+    const a = byTitle('A');
+    const a2 = byTitle('A2');
+    const b = byTitle('B');
+    const f = byTitle('额外根文件夹');
+    const b2 = byTitle('B2');
+    expect(a && b && a2 && f && b2).toBeTruthy();
+
+    for (const n of [a, a2, b, f]) {
+      expect(n.parentId).toBe('root:bar');
+    }
+    expect(b2.parentId).toBe(f.id);
+    expect(Object.keys(state.tree)).toHaveLength(5);
+    expect(getChildren(state.tree, 'root:bar').map((n) => n.title)).toEqual([
+      'A2',
+      'A',
+      'B',
+      '额外根文件夹',
+    ]);
+    expect(Object.keys(state.mapping.byChromeId)).toHaveLength(5);
+
+    const noExtra = buildObservedState({
+      chromeTree: twoBarTree,
+      rootIds: ids,
+      enabledRoots: ['root:bar'],
+      previous: null,
+      now: 5000,
+      stampFactory: createStampFactory('dev'),
+    });
+    expect(Object.keys(noExtra.state.tree)).toHaveLength(2);
+    expect(Object.values(noExtra.state.tree).map((n) => n.title).sort()).toEqual(['A', 'A2']);
+
+    const crossPrimary = buildObservedState({
+      chromeTree: twoBarTree,
+      rootIds: ids,
+      enabledRoots: ['root:bar'],
+      extraRootIds: { 'root:bar': ['2', '101', '1', '1'] },
+      previous: null,
+      now: 5000,
+      stampFactory: createStampFactory('dev'),
+    });
+    expect(Object.keys(crossPrimary.state.tree)).toHaveLength(5);
+    expect(Object.values(crossPrimary.state.tree).some((n) => n.title === 'O')).toBe(false);
+  });
+});
+
+describe('localDiff 顺序观测与写回往返', () => {
+  function chromeBarWithOrder(order: Array<{ id: string; title: string }>): ChromeNodeLike[] {
+    return [
+      {
+        id: '0',
+        title: '',
+        children: [
+          {
+            id: '101',
+            title: '书签栏',
+            folderType: 'bookmarks-bar',
+            children: order.map((item, idx) => ({
+              id: item.id,
+              title: item.title,
+              url: `https://${item.id}.example/`,
+              index: idx,
+              dateAdded: 1000,
+            })),
+          },
+        ],
+      },
+    ];
+  }
+
+  it('重排为 D,B,A,C 后顺序精确观测；LIS 保留项 orderKey 与 order Stamp 不变；写回后再次观测不伪造 order 变更', () => {
+    const initial = [
+      { id: 'c-a', title: 'A' },
+      { id: 'c-b', title: 'B' },
+      { id: 'c-c', title: 'C' },
+      { id: 'c-d', title: 'D' },
+    ];
+    const r1 = buildObservedState({
+      chromeTree: chromeBarWithOrder(initial),
+      rootIds,
+      enabledRoots: ['root:bar'],
+      previous: null,
+      now: 1000,
+      stampFactory: createStampFactory('dev', 10),
+    });
+    expect(getChildren(r1.state.tree, 'root:bar').map((n) => n.title)).toEqual(['A', 'B', 'C', 'D']);
+    const prevTree = r1.state.tree;
+
+    const reordered = [
+      { id: 'c-d', title: 'D' },
+      { id: 'c-b', title: 'B' },
+      { id: 'c-a', title: 'A' },
+      { id: 'c-c', title: 'C' },
+    ];
+    const r2 = buildObservedState({
+      chromeTree: chromeBarWithOrder(reordered),
+      rootIds,
+      enabledRoots: ['root:bar'],
+      previous: r1.state,
+      now: 2000,
+      stampFactory: createStampFactory('dev', 1000),
+    });
+    const newTree = r2.state.tree;
+    const ordered2 = getChildren(newTree, 'root:bar');
+    expect(ordered2.map((n) => n.title)).toEqual(['D', 'B', 'A', 'C']);
+
+    let kept = 0;
+    let changed = 0;
+    for (const n of ordered2) {
+      const prev = prevTree[n.id];
+      expect(prev).toBeTruthy();
+      if (n.orderKey === prev.orderKey) {
+        kept++;
+        expect(n.stamps.order).toEqual(prev.stamps.order);
+      } else {
+        changed++;
+        expect(n.stamps.order.wall).toBe(2000);
+        expect(n.stamps.order).not.toEqual(prev.stamps.order);
+      }
+    }
+    expect(kept).toBeGreaterThanOrEqual(2);
+    expect(changed).toBeGreaterThanOrEqual(1);
+
+    const chromeAfterDrift = chromeBarWithOrder([
+      { id: 'c-c', title: 'C' },
+      { id: 'c-a', title: 'A' },
+      { id: 'c-d', title: 'D' },
+      { id: 'c-b', title: 'B' },
+    ]);
+    const barRoot = chromeAfterDrift[0].children![0];
+    const orderedTitles = ordered2.map((n) => n.title);
+    const liveKids = barRoot.children!;
+    const reorderedLive = orderedTitles.map((title) => liveKids.find((k) => k.title === title)!);
+    barRoot.children = reorderedLive.map((node, idx) => ({ ...node, index: idx }));
+
+    const r3 = buildObservedState({
+      chromeTree: chromeAfterDrift,
+      rootIds,
+      enabledRoots: ['root:bar'],
+      previous: { tree: newTree, mapping: r2.state.mapping },
+      now: 3000,
+      stampFactory: createStampFactory('dev', 5000),
+    });
+    expect(getChildren(r3.state.tree, 'root:bar').map((n) => n.title)).toEqual(orderedTitles);
+    for (const id of Object.keys(newTree)) {
+      expect(r3.state.tree[id].orderKey).toBe(newTree[id].orderKey);
+      expect(r3.state.tree[id].stamps).toEqual(newTree[id].stamps);
+    }
+  });
+});

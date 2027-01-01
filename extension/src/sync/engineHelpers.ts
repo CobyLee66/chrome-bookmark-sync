@@ -5,14 +5,18 @@ import type {
   ResolutionRecord,
   Stamp,
   StampFactory,
-  SyncNode,
 } from '@bookmark-sync/shared/types';
-import { cloneNode, cloneTree, isVirtualRoot, normalizeUrl } from '@bookmark-sync/shared/tree';
-import { compareStamp } from '@bookmark-sync/shared/stamp';
+import { cloneNode, isVirtualRoot } from '@bookmark-sync/shared/tree';
 import { applyLocalObservationToBranch } from '@bookmark-sync/shared/localDiff';
 import type { EventHint, ObservedState } from '@bookmark-sync/shared/localDiff';
 import type { Settings } from '../storage/settings';
 import type { SyncReport } from '../storage/db';
+
+export {
+  buildSmartAlignment,
+  buildRemoteWinsOnboardingTarget,
+} from '@bookmark-sync/shared/align';
+export type { SmartAlignment } from '@bookmark-sync/shared/align';
 
 export const WEEK_MS = 7 * 24 * 3600 * 1000;
 
@@ -130,24 +134,75 @@ export function ensureValidParents(input: NodeMap): NodeMap {
     const n = tree[id];
     if (n.kind === 'bookmark') n.url = n.url ?? '';
     else delete n.url;
-    if (n.parentId === id) n.parentId = 'root:other';
-    if (!isVirtualRoot(n.parentId)) {
-      let curr: string = n.parentId;
-      const seen = new Set<string>([id]);
-      let ok = false;
-      for (let step = 0; step < Object.keys(tree).length + 2; step++) {
-        if (isVirtualRoot(curr)) {
-          ok = true;
-          break;
-        }
-        if (seen.has(curr)) break;
+  }
+
+  const directParentValid = (id: string): boolean => {
+    const pid = tree[id].parentId;
+    if (isVirtualRoot(pid)) return true;
+    if (!pid || pid === id) return false;
+    const p = tree[pid];
+    return Boolean(p && p.kind === 'folder');
+  };
+
+  const fallbackParentFor = (id: string): string => {
+    const chainToId = (targetPid: string): boolean => {
+      let curr: string | undefined = targetPid;
+      const seen = new Set<string>();
+      while (curr && !isVirtualRoot(curr) && !seen.has(curr)) {
+        if (curr === id) return true;
         seen.add(curr);
-        const p = tree[curr];
-        if (!p || p.kind !== 'folder') break;
-        curr = p.parentId;
+        curr = tree[curr]?.parentId;
       }
-      if (!ok) n.parentId = isVirtualRoot(n.parentId) ? n.parentId : 'root:other';
+      return false;
+    };
+    let anc: string | undefined = input[id]?.parentId;
+    const seen = new Set<string>([id]);
+    while (anc && !seen.has(anc)) {
+      if (isVirtualRoot(anc)) return anc;
+      seen.add(anc);
+      if (tree[anc] && tree[anc].kind === 'folder' && !chainToId(anc)) return anc;
+      anc = input[anc]?.parentId;
     }
+    return 'root:other';
+  };
+
+  const ids = Object.keys(tree).sort();
+  for (let pass = 0; pass <= ids.length; pass++) {
+    let changed = false;
+    for (const id of ids) {
+      if (directParentValid(id)) continue;
+      const fp = fallbackParentFor(id);
+      if (tree[id].parentId !== fp) {
+        tree[id].parentId = fp;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  const done = new Set<string>();
+  for (const startId of ids) {
+    if (done.has(startId)) continue;
+    const path: string[] = [];
+    const pos = new Map<string, number>();
+    let curr: string | undefined = startId;
+    while (curr !== undefined && !isVirtualRoot(curr) && !done.has(curr) && tree[curr]) {
+      if (pos.has(curr)) {
+        const last = path[path.length - 1];
+        if (last && tree[last]) {
+          tree[last].parentId = isVirtualRoot(tree[last].parentId) ? tree[last].parentId : 'root:other';
+        }
+        break;
+      }
+      pos.set(curr, path.length);
+      path.push(curr);
+      curr = tree[curr].parentId;
+    }
+    for (const x of path) done.add(x);
+  }
+
+  for (const id of ids) {
+    if (!directParentValid(id)) tree[id].parentId = 'root:other';
   }
   return tree;
 }
@@ -177,96 +232,4 @@ export function countNodeKinds(tree: NodeMap): { folders: number; bookmarks: num
     else if (n.kind === 'bookmark') bookmarks += 1;
   }
   return { folders, bookmarks };
-}
-
-function virtualRootOfNode(tree: NodeMap, node: SyncNode): string {
-  let curr: string | undefined = node.parentId;
-  const seen = new Set<string>([node.id]);
-  while (curr && !seen.has(curr)) {
-    if (isVirtualRoot(curr)) return curr;
-    seen.add(curr);
-    const p: SyncNode | undefined = tree[curr];
-    if (!p) break;
-    curr = p.parentId;
-  }
-  return 'root:other';
-}
-
-function minStamp(a: Stamp, b: Stamp): Stamp {
-  return compareStamp(a, b) <= 0 ? { ...a } : { ...b };
-}
-
-export function buildSmartAlignment(
-  localTree: NodeMap,
-  remoteTree: NodeMap,
-): { syntheticBase: NodeMap; alignedLocal: NodeMap; alignedRemote: NodeMap } {
-  const groupByUrl = (tree: NodeMap): Map<string, SyncNode[]> => {
-    const m = new Map<string, SyncNode[]>();
-    for (const id of Object.keys(tree)) {
-      const n = tree[id];
-      if (!n || n.kind !== 'bookmark') continue;
-      const u = normalizeUrl(n.url);
-      if (!u) continue;
-      const arr = m.get(u);
-      if (arr) arr.push(n);
-      else m.set(u, [n]);
-    }
-    return m;
-  };
-
-  const localGroups = groupByUrl(localTree);
-  const remoteGroups = groupByUrl(remoteTree);
-  const remoteUnique = new Map<string, SyncNode>();
-  for (const [u, arr] of remoteGroups) {
-    if (arr.length === 1) remoteUnique.set(u, arr[0]);
-  }
-
-  const alignedLocal: NodeMap = cloneTree(localTree);
-  const alignedRemote: NodeMap = cloneTree(remoteTree);
-  const syntheticBase: NodeMap = {};
-
-  const urls = Array.from(localGroups.keys()).sort();
-  for (const u of urls) {
-    const lArr = localGroups.get(u) ?? [];
-    if (lArr.length !== 1) continue;
-    const lNode = lArr[0];
-    const rNode = remoteUnique.get(u);
-    if (!rNode) continue;
-
-    const commonId = lNode.id < rNode.id ? lNode.id : rNode.id;
-    const lp = lNode.parentId;
-    const rp = rNode.parentId;
-    const commonParent = lp === rp && isVirtualRoot(lp) ? lp : virtualRootOfNode(localTree, lNode);
-
-    const localCopy = cloneNode(lNode);
-    localCopy.id = commonId;
-    localCopy.parentId = commonParent;
-
-    const remoteCopy = cloneNode(rNode);
-    remoteCopy.id = commonId;
-    remoteCopy.parentId = commonParent;
-
-    if (lNode.id !== commonId) delete alignedLocal[lNode.id];
-    if (rNode.id !== commonId) delete alignedRemote[rNode.id];
-    alignedLocal[commonId] = localCopy;
-    alignedRemote[commonId] = remoteCopy;
-
-    const baseNode: SyncNode = {
-      id: commonId,
-      kind: 'bookmark',
-      parentId: commonParent,
-      orderKey: lNode.orderKey < rNode.orderKey ? lNode.orderKey : rNode.orderKey,
-      title: lNode.title === rNode.title ? lNode.title : rNode.title,
-      url: lNode.url ?? '',
-      stamps: {
-        title: minStamp(lNode.stamps.title, rNode.stamps.title),
-        parent: minStamp(lNode.stamps.parent, rNode.stamps.parent),
-        order: minStamp(lNode.stamps.order, rNode.stamps.order),
-        url: minStamp(lNode.stamps.url ?? lNode.stamps.title, rNode.stamps.url ?? rNode.stamps.title),
-      },
-    };
-    syntheticBase[commonId] = baseNode;
-  }
-
-  return { syntheticBase: ensureValidParents(syntheticBase), alignedLocal: ensureValidParents(alignedLocal), alignedRemote: ensureValidParents(alignedRemote) };
 }

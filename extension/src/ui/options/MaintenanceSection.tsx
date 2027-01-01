@@ -181,7 +181,7 @@ export function MaintenanceSection(props: { activeHash: string }) {
             <div className="btn-group">
               <button
                 type="button"
-                className="btn btn-danger-outline"
+                className="btn btn-danger"
                 disabled={busy !== null}
                 onClick={() => void runCompact('apply')}
               >

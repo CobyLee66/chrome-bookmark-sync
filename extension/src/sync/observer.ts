@@ -1,19 +1,21 @@
 import type { MappingState, NodeMap, RootIdMap, StampFactory, VirtualRootId } from '@bookmark-sync/shared/types';
-import { isVirtualRoot, normalizeUrl } from '@bookmark-sync/shared/tree';
+import { getChildren, isVirtualRoot, normalizeUrl } from '@bookmark-sync/shared/tree';
 import { buildObservedState } from '@bookmark-sync/shared/localDiff';
 import type { ObservedState, EventHint } from '@bookmark-sync/shared/localDiff';
 import { planApply } from '@bookmark-sync/shared/applyPlan';
 import type { LiveChromeNode } from '@bookmark-sync/shared/applyPlan';
 import type { Settings } from '../storage/settings';
 import { getObserved, nextStampFactory, putBackup, saveMeta, kvSet } from '../storage/db';
+import { computeChromeMoveApiIndex } from './moveOrder';
 export interface ChromeEnv {
   chromeTree: chrome.bookmarks.BookmarkTreeNode[];
   rootIds: RootIdMap;
 }
 
 type ChromeNode = chrome.bookmarks.BookmarkTreeNode;
+type ChromeNodeWithSyncing = ChromeNode & { syncing?: boolean };
 
-interface LocatedRoots {
+export interface LocatedRoots {
   rootIds: RootIdMap;
   mobilePresent: boolean;
 }
@@ -32,71 +34,93 @@ const ROOT_TITLE_PATTERNS = {
   mobile: /^(移动书签|手机书签|mobile\s*bookmarks?)$/i,
 };
 
-function findByFolderType(nodes: ChromeNode[], ft: string): string | undefined {
+function isEligibleRootCandidate(n: ChromeNode): boolean {
+  return !isManagedRootFolder(n) && !hasUnmodifiable(n);
+}
+
+function pickPrimaryCandidate(candidates: ChromeNode[]): string | undefined {
+  if (candidates.length === 0) return undefined;
+  const ranked = candidates.map((n, idx) => ({ n, idx }));
+  ranked.sort((a, b) => {
+    const sa = (a.n as ChromeNodeWithSyncing).syncing === true ? 1 : 0;
+    const sb = (b.n as ChromeNodeWithSyncing).syncing === true ? 1 : 0;
+    if (sa !== sb) return sb - sa;
+    const ca = (a.n.children ?? []).length;
+    const cb = (b.n.children ?? []).length;
+    if (ca !== cb) return cb - ca;
+    return a.idx - b.idx;
+  });
+  return ranked[0].n.id;
+}
+
+function findUntypedTitleCandidate(nodes: ChromeNode[], re: RegExp): string | undefined {
   for (const n of nodes) {
-    if (n.folderType === ft && !isManagedRootFolder(n) && !hasUnmodifiable(n)) return n.id;
-  }
-  for (const n of nodes) {
-    if (n.folderType === ft && !isManagedRootFolder(n)) return n.id;
+    if (n.folderType) continue;
+    if (!isEligibleRootCandidate(n)) continue;
+    if (re.test(String(n.title ?? '').trim())) return n.id;
   }
   return undefined;
 }
 
-function findByTitle(nodes: ChromeNode[], re: RegExp): string | undefined {
-  for (const n of nodes) {
-    if (!isManagedRootFolder(n) && re.test(String(n.title ?? '').trim())) return n.id;
-  }
-  return undefined;
-}
-
-function locateRoots(chromeTree: ChromeNode[]): LocatedRoots {
+export function locateRoots(chromeTree: ChromeNode[]): LocatedRoots {
   let rootNode = chromeTree.find((n) => n && n.id === '0');
   if (!rootNode) rootNode = chromeTree[0];
-
-  const allNodes: ChromeNode[] = [];
-  const stack: ChromeNode[] = [];
-  for (let i = chromeTree.length - 1; i >= 0; i--) {
-    if (chromeTree[i]) stack.push(chromeTree[i]);
-  }
-  while (stack.length > 0) {
-    const cur = stack.pop()!;
-    allNodes.push(cur);
-    const kids = cur.children ?? [];
-    for (let i = kids.length - 1; i >= 0; i--) {
-      if (kids[i]) stack.push(kids[i]);
-    }
-  }
 
   const rootId = rootNode ? rootNode.id : '0';
   const topChildren = (rootNode?.children ?? []).filter(
     (n) => n && typeof n.id === 'string' && n.id !== rootId,
   );
-  const orderedTop = topChildren.filter((n) => !isManagedRootFolder(n) && !hasUnmodifiable(n));
+  const orderedTop = topChildren.filter(isEligibleRootCandidate);
+
+  const barPool = topChildren.filter(
+    (n) => n.folderType === 'bookmarks-bar' && isEligibleRootCandidate(n),
+  );
+  const otherPool = topChildren.filter(
+    (n) => n.folderType === 'other' && isEligibleRootCandidate(n),
+  );
+
+  const barRaw =
+    pickPrimaryCandidate(barPool) ?? findUntypedTitleCandidate(topChildren, ROOT_TITLE_PATTERNS.bar);
+  const otherRaw =
+    pickPrimaryCandidate(otherPool) ?? findUntypedTitleCandidate(topChildren, ROOT_TITLE_PATTERNS.other);
 
   const barId =
-    findByFolderType(topChildren, 'bookmarks-bar') ??
-    findByFolderType(allNodes, 'bookmarks-bar') ??
-    findByTitle(topChildren, ROOT_TITLE_PATTERNS.bar) ??
-    orderedTop[0]?.id ??
-    topChildren[0]?.id ??
+    barRaw ??
+    orderedTop.find((n) => n.id !== otherRaw && n.folderType !== 'mobile')?.id ??
+    orderedTop.find((n) => n.id !== otherRaw)?.id ??
+    topChildren.find((n) => n.id !== otherRaw)?.id ??
     rootId;
 
-  const otherId =
-    findByFolderType(topChildren, 'other') ??
-    findByFolderType(allNodes, 'other') ??
-    findByTitle(topChildren, ROOT_TITLE_PATTERNS.other) ??
+  let otherId =
+    otherRaw ??
+    orderedTop.find((n) => n.id !== barId && n.folderType !== 'mobile')?.id ??
     orderedTop.find((n) => n.id !== barId)?.id ??
+    topChildren.find((n) => n.id !== barId)?.id ??
     rootId;
+  if (otherId === barId) {
+    otherId = topChildren.find((n) => n.id !== barId)?.id ?? rootId;
+  }
 
+  const mobilePool = topChildren.filter(
+    (n) =>
+      n.folderType === 'mobile' &&
+      isEligibleRootCandidate(n) &&
+      n.id !== barId &&
+      n.id !== otherId,
+  );
   const mobileRaw =
-    findByFolderType(topChildren, 'mobile') ??
-    findByFolderType(allNodes, 'mobile') ??
-    findByTitle(topChildren, ROOT_TITLE_PATTERNS.mobile) ??
-    (orderedTop.length >= 3 && orderedTop[2].id !== barId && orderedTop[2].id !== otherId
-      ? orderedTop[2].id
-      : undefined);
+    pickPrimaryCandidate(mobilePool) ??
+    findUntypedTitleCandidate(
+      topChildren.filter((n) => n.id !== barId && n.id !== otherId),
+      ROOT_TITLE_PATTERNS.mobile,
+    );
 
-  const mobilePresent = typeof mobileRaw === 'string' && mobileRaw.length > 0 && mobileRaw !== rootId;
+  const mobilePresent =
+    typeof mobileRaw === 'string' &&
+    mobileRaw.length > 0 &&
+    mobileRaw !== rootId &&
+    mobileRaw !== barId &&
+    mobileRaw !== otherId;
 
   return {
     mobilePresent,
@@ -106,6 +130,41 @@ function locateRoots(chromeTree: ChromeNode[]): LocatedRoots {
       'root:mobile': mobilePresent ? mobileRaw : otherId,
     },
   };
+}
+
+export function collectExtraRootIds(
+  chromeTree: ChromeNode[],
+  rootIds: RootIdMap,
+): Partial<Record<VirtualRootId, string[]>> {
+  const rootNode = chromeTree.find((n) => n && n.id === '0') ?? chromeTree[0];
+  const rootId = rootNode ? rootNode.id : '0';
+  const topChildren = (rootNode?.children ?? []).filter(
+    (n) => n && typeof n.id === 'string' && n.id !== rootId,
+  );
+  const { mobilePresent } = locateRoots(chromeTree);
+  const primaryIds = new Set<string>([
+    rootIds['root:bar'],
+    rootIds['root:other'],
+    rootIds['root:mobile'],
+  ]);
+  const out: Partial<Record<VirtualRootId, string[]>> = {};
+  const specs: Array<{ vr: VirtualRootId; ft: string }> = [
+    { vr: 'root:bar', ft: 'bookmarks-bar' },
+    { vr: 'root:other', ft: 'other' },
+  ];
+  if (mobilePresent) specs.push({ vr: 'root:mobile', ft: 'mobile' });
+
+  for (const { vr, ft } of specs) {
+    const ids: string[] = [];
+    for (const n of topChildren) {
+      if (n.folderType !== ft) continue;
+      if (!isEligibleRootCandidate(n)) continue;
+      if (primaryIds.has(n.id) || ids.includes(n.id)) continue;
+      ids.push(n.id);
+    }
+    if (ids.length > 0) out[vr] = ids;
+  }
+  return out;
 }
 
 function enabledRootsForSettings(settings: Settings, mobilePresent: boolean): VirtualRootId[] {
@@ -171,6 +230,7 @@ export async function observeLocalChrome(
     chromeTree,
     rootIds,
     enabledRoots,
+    extraRootIds: collectExtraRootIds(chromeTree, rootIds),
     previous,
     eventHints: hints,
     now: now ?? Date.now(),
@@ -218,7 +278,7 @@ function collectSubtreeIds(nodes: ChromeNode[]): string[] {
   return ids;
 }
 
-interface ExecCtx {
+export interface ExecCtx {
   target: NodeMap;
   rootIds: RootIdMap;
   nodeToChrome: Map<string, string>;
@@ -405,7 +465,33 @@ async function execUpdate(
   }
 }
 
-async function execMove(
+function syncSimArrayFromIds(ctx: ExecCtx, parentChromeId: string, ids: string[]): void {
+  const arr = ctxEnsureArr(ctx, parentChromeId);
+  const nextSet = new Set(ids);
+  for (const oldId of arr) {
+    if (!nextSet.has(oldId) && ctx.simParent.get(oldId) === parentChromeId) {
+      ctx.simParent.delete(oldId);
+    }
+  }
+  arr.length = 0;
+  arr.push(...ids);
+  for (const id of ids) {
+    ctx.simParent.set(id, parentChromeId);
+  }
+}
+
+async function refreshSimChildren(ctx: ExecCtx, parentChromeId: string): Promise<void> {
+  const kids = await chrome.bookmarks.getChildren(parentChromeId);
+  const list = (kids ?? []).filter((k) => k && typeof k.id === 'string');
+  syncSimArrayFromIds(ctx, parentChromeId, list.map((k) => k.id));
+  for (const k of list) {
+    ctx.simAlive.add(k.id);
+    ctx.simTitle.set(k.id, k.title ?? '');
+    ctx.simUrl.set(k.id, typeof k.url === 'string' ? k.url : undefined);
+  }
+}
+
+export async function execMove(
   ctx: ExecCtx,
   nodeId: string,
   fallbackChromeId: string,
@@ -426,30 +512,44 @@ async function execMove(
   }
 
   const oldParent = ctx.simParent.get(chromeId);
-  const oldArr = oldParent !== undefined ? ctxEnsureArr(ctx, oldParent) : undefined;
-  const oldIdxInArr = oldArr ? oldArr.indexOf(chromeId) : -1;
-  if (oldArr && oldIdxInArr >= 0) oldArr.splice(oldIdxInArr, 1);
-
-  const newArr = ctxEnsureArr(ctx, targetParentChromeId);
-  const existingInNew = newArr.indexOf(chromeId);
-  if (existingInNew >= 0) newArr.splice(existingInNew, 1);
-  const idx = Math.max(0, Math.min(index, newArr.length));
-  newArr.splice(idx, 0, chromeId);
-  ctx.simParent.set(chromeId, targetParentChromeId);
-  ctx.simAlive.add(chromeId);
+  const targetArr = ctxEnsureArr(ctx, targetParentChromeId);
+  const oldIndexInTargetPreRemoval = targetArr.indexOf(chromeId);
+  const targetPreRemovalLength = targetArr.length;
+  const sameParentInArr = oldIndexInTargetPreRemoval >= 0;
+  const maxPostIndex = sameParentInArr ? targetPreRemovalLength - 1 : targetPreRemovalLength;
+  const rawDesired = Number.isFinite(index) ? Math.trunc(index) : 0;
+  const postIdx = Math.max(0, Math.min(rawDesired, Math.max(0, maxPostIndex)));
+  const apiIndex = computeChromeMoveApiIndex({
+    oldParentChromeId: oldParent,
+    oldIndexInTargetPreRemoval,
+    targetParentChromeId,
+    desiredPostIndex: rawDesired,
+    targetPreRemovalLength,
+  });
 
   try {
-    await chrome.bookmarks.move(chromeId, { parentId: targetParentChromeId, index: idx });
+    await chrome.bookmarks.move(chromeId, { parentId: targetParentChromeId, index: apiIndex });
+    if (oldParent !== undefined && oldParent !== targetParentChromeId) {
+      const oldArr = ctxEnsureArr(ctx, oldParent);
+      const oldIdxInArr = oldArr.indexOf(chromeId);
+      if (oldIdxInArr >= 0) oldArr.splice(oldIdxInArr, 1);
+    }
+    const nextArr = targetArr.filter((id) => id !== chromeId);
+    nextArr.splice(Math.min(postIdx, nextArr.length), 0, chromeId);
+    targetArr.length = 0;
+    targetArr.push(...nextArr);
+    ctx.simParent.set(chromeId, targetParentChromeId);
+    ctx.simAlive.add(chromeId);
     ctxSetMapping(ctx, nodeId, chromeId);
   } catch (err) {
-    const curIdx = newArr.indexOf(chromeId);
-    if (curIdx >= 0) newArr.splice(curIdx, 1);
-    if (oldParent !== undefined && oldArr) {
-      const restoreIdx = Math.min(Math.max(oldIdxInArr, 0), oldArr.length);
-      oldArr.splice(restoreIdx, 0, chromeId);
-      ctx.simParent.set(chromeId, oldParent);
-    } else {
-      ctx.simParent.delete(chromeId);
+    const refreshParents = new Set<string>([targetParentChromeId]);
+    if (oldParent !== undefined) refreshParents.add(oldParent);
+    for (const pid of refreshParents) {
+      try {
+        await refreshSimChildren(ctx, pid);
+      } catch {
+        // ignore refresh failure, keep original move error
+      }
     }
     ctxAddError(ctx, nodeId, 'move', err);
   }
@@ -494,7 +594,10 @@ function cleanupRemovedFromSim(ctx: ExecCtx, removedChromeIds: string[], nodeIds
   }
   for (const pid of affectedParents) {
     const arr = ctx.simChildren.get(pid);
-    if (arr) ctx.simChildren.set(pid, arr.filter((cid) => !idSet.has(cid)));
+    if (!arr) continue;
+    const next = arr.filter((cid) => !idSet.has(cid));
+    arr.length = 0;
+    arr.push(...next);
   }
   for (const id of idSet) {
     ctx.simChildren.delete(id);
@@ -570,7 +673,7 @@ async function execRemove(
   }
 }
 
-function createInitialExecCtx(
+export function createInitialExecCtx(
   target: NodeMap,
   rootIds: RootIdMap,
   currentFlat: LiveChromeNode[],
@@ -680,6 +783,115 @@ function buildCleanMapping(target: NodeMap, nodeToChrome: Map<string, string>, v
   return { byChromeId, byNodeId };
 }
 
+function isUnderEnabledRoot(
+  target: NodeMap,
+  parentId: string,
+  enabledSet: Set<VirtualRootId>,
+): boolean {
+  let cur = parentId;
+  const seen = new Set<string>();
+  while (!isVirtualRoot(cur)) {
+    if (seen.has(cur)) return false;
+    seen.add(cur);
+    const next = target[cur]?.parentId;
+    if (!next) return false;
+    cur = next;
+  }
+  return enabledSet.has(cur as VirtualRootId);
+}
+
+export async function alignAppliedOrderInChrome(
+  ctx: ExecCtx,
+  enabledRoots: VirtualRootId[],
+  rootIds: RootIdMap,
+): Promise<void> {
+  const enabledSet = new Set<VirtualRootId>(enabledRoots);
+  const parentKeys: string[] = [...enabledRoots];
+  for (const id of Object.keys(ctx.target)) {
+    const n = ctx.target[id];
+    if (!n || n.kind !== 'folder') continue;
+    if (!isUnderEnabledRoot(ctx.target, n.parentId, enabledSet)) continue;
+    parentKeys.push(id);
+  }
+
+  for (const parentKey of parentKeys) {
+    const targetChromeParentId = isVirtualRoot(parentKey)
+      ? rootIds[parentKey as VirtualRootId]
+      : ctx.nodeToChrome.get(parentKey);
+    if (!targetChromeParentId) {
+      ctx.internalWarnings.push(
+        `顺序对齐跳过：未找到父目录对应的 Chrome ID（nodeId=${parentKey}）`,
+      );
+      continue;
+    }
+
+    try {
+      const kids = await chrome.bookmarks.getChildren(targetChromeParentId);
+      const list = (kids ?? []).filter((k) => k && typeof k.id === 'string');
+      const liveIds = list.map((k) => k.id);
+      if (list.some((k) => hasUnmodifiableForExec(k))) {
+        ctx.internalWarnings.push(
+          `顺序对齐跳过：目录（chromeId=${targetChromeParentId}）包含系统保护子项，不移动受保护节点`,
+        );
+        syncSimArrayFromIds(ctx, targetChromeParentId, liveIds);
+        continue;
+      }
+
+      const liveSet = new Set(liveIds);
+      const wantedIds: string[] = [];
+      const wantedSeen = new Set<string>();
+      for (const child of getChildren(ctx.target, parentKey)) {
+        const cid = ctx.nodeToChrome.get(child.id);
+        if (!cid || !liveSet.has(cid) || wantedSeen.has(cid)) continue;
+        wantedSeen.add(cid);
+        wantedIds.push(cid);
+      }
+      const wantedSet = new Set(wantedIds);
+      const targetSeq = [...wantedIds, ...liveIds.filter((id) => !wantedSet.has(id))];
+
+      const cur = [...liveIds];
+      syncSimArrayFromIds(ctx, targetChromeParentId, cur);
+      for (let i = 0; i < targetSeq.length; i++) {
+        const wantId = targetSeq[i];
+        if (cur[i] === wantId) continue;
+        const curIdx = cur.indexOf(wantId);
+        if (curIdx < 0) continue;
+        const apiIndex = computeChromeMoveApiIndex({
+          oldParentChromeId: targetChromeParentId,
+          oldIndexInTargetPreRemoval: curIdx,
+          targetParentChromeId: targetChromeParentId,
+          desiredPostIndex: i,
+          targetPreRemovalLength: cur.length,
+        });
+        try {
+          await chrome.bookmarks.move(wantId, { parentId: targetChromeParentId, index: apiIndex });
+          cur.splice(curIdx, 1);
+          cur.splice(i, 0, wantId);
+          syncSimArrayFromIds(ctx, targetChromeParentId, cur);
+        } catch (err) {
+          ctxAddError(ctx, ctx.chromeToNode.get(wantId) ?? wantId, 'move', err);
+          try {
+            const fresh = await chrome.bookmarks.getChildren(targetChromeParentId);
+            const freshIds = (fresh ?? [])
+              .filter((k) => k && typeof k.id === 'string')
+              .map((k) => k.id);
+            cur.length = 0;
+            cur.push(...freshIds);
+            syncSimArrayFromIds(ctx, targetChromeParentId, cur);
+          } catch (refreshErr) {
+            ctx.internalWarnings.push(
+              `顺序对齐失败后刷新子节点失败（chromeId=${targetChromeParentId}）：${errMessage(refreshErr)}`,
+            );
+          }
+        }
+      }
+    } catch (err) {
+      ctx.internalWarnings.push(
+        `顺序对齐读取子节点失败（chromeId=${targetChromeParentId}）：${errMessage(err)}`,
+      );
+    }
+  }
+}
 
 export async function applyTreeToChrome(
   target: NodeMap,
@@ -763,6 +975,13 @@ export async function applyTreeToChrome(
     }
   }
 
+  const preDetection = locateRoots(chromeTree);
+  await alignAppliedOrderInChrome(
+    ctx,
+    enabledRootsForSettings(settings, preDetection.mobilePresent),
+    rootIds,
+  );
+
   await kvSet('mapping-checkpoint', null).catch(() => {});
 
   const postEnv = await readChromeEnv();
@@ -777,6 +996,7 @@ export async function applyTreeToChrome(
     chromeTree: latestTree,
     rootIds: latestRootIds,
     enabledRoots: enabledRootsForSettings(settings, postDetection.mobilePresent),
+    extraRootIds: collectExtraRootIds(latestTree, latestRootIds),
     previous: { tree: target, mapping: cleanMapping },
     eventHints: [],
     now: Date.now(),

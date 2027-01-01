@@ -62,7 +62,7 @@ export function NoticeBanner(props: {
     actionNode = (
       <button
         type="button"
-        className="btn btn-sm btn-primary"
+        className="btn btn-sm btn-danger"
         disabled={confirmBusy}
         onClick={onConfirmDelete}
       >

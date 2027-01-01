@@ -489,7 +489,7 @@ export function ConflictsApp() {
           actions={
             <button
               type="button"
-              className="btn btn-sm btn-primary"
+              className="btn btn-sm btn-danger"
               disabled={confirmBusy}
               onClick={() => void handleConfirmLargeDelete()}
             >

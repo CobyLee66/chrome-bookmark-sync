@@ -220,7 +220,7 @@ export function BackupSection(props: {
                         </button>
                         <button
                           type="button"
-                          className="btn btn-sm btn-danger-outline"
+                          className="btn btn-sm btn-danger"
                           disabled={busy !== null}
                           onClick={() => void handleRestoreBackup(item)}
                         >

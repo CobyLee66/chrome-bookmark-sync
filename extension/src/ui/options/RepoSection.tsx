@@ -521,7 +521,7 @@ export function RepoSection(props: {
             {hasFolderBinding || settings.localRepoId ? (
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
+                className="btn btn-danger"
                 disabled={isWorking}
                 onClick={() => void handleClearLocalBinding()}
               >

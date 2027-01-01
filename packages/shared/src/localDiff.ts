@@ -41,6 +41,7 @@ export interface BuildTreeInput {
   chromeTree: ChromeNodeLike[];
   rootIds: RootIdMap;
   enabledRoots: VirtualRootId[];
+  extraRootIds?: Partial<Record<VirtualRootId, string[]>>;
   previous: ObservedState | null;
   baseTree?: NodeMap;
   eventHints?: EventHint[];
@@ -88,9 +89,16 @@ export function buildObservedState(input: BuildTreeInput): {
   const prevMapping: MappingState = previous?.mapping ?? { byChromeId: {}, byNodeId: {} };
 
   const allVirtualRealIds = new Set<string>();
+  const primaryRootIds = new Set<string>();
   for (const vr of VIRTUAL_ROOTS) {
     const rid = rootIds[vr];
-    if (rid !== undefined && rid !== null) allVirtualRealIds.add(rid);
+    if (rid !== undefined && rid !== null) {
+      allVirtualRealIds.add(rid);
+      primaryRootIds.add(rid);
+    }
+    for (const extraId of input.extraRootIds?.[vr] ?? []) {
+      if (typeof extraId === 'string' && extraId !== '') allVirtualRealIds.add(extraId);
+    }
   }
 
   const findById = (nodes: ChromeNodeLike[], id: string): ChromeNodeLike | undefined => {
@@ -143,10 +151,18 @@ export function buildObservedState(input: BuildTreeInput): {
   for (const vr of VIRTUAL_ROOTS) {
     if (!enabledSet.has(vr)) continue;
     const realRootId = rootIds[vr];
-    if (realRootId === undefined || realRootId === null) continue;
-    const rootNode = findById(chromeTree, realRootId);
-    if (!rootNode) continue;
-    collectChildren(rootNode, vr, -1);
+    if (realRootId !== undefined && realRootId !== null) {
+      const rootNode = findById(chromeTree, realRootId);
+      if (rootNode) collectChildren(rootNode, vr, -1);
+    }
+    const seenExtraIds = new Set<string>();
+    for (const extraId of input.extraRootIds?.[vr] ?? []) {
+      if (typeof extraId !== 'string' || extraId === '') continue;
+      if (primaryRootIds.has(extraId) || seenExtraIds.has(extraId)) continue;
+      seenExtraIds.add(extraId);
+      const extraRootNode = findById(chromeTree, extraId);
+      if (extraRootNode) collectChildren(extraRootNode, vr, -1);
+    }
   }
 
   const kindOf = (c: ChromeNodeLike): SyncNodeKind => (c.url !== undefined ? 'bookmark' : 'folder');
