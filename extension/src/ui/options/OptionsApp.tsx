@@ -29,6 +29,7 @@ export function OptionsApp() {
   const [history, setHistory] = useState<HistoryItem[] | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyLocalOnly, setHistoryLocalOnly] = useState(true);
   const [activeHash, setActiveHash] = useState(() => window.location.hash || '#overview');
   const [syncBusy, setSyncBusy] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -45,14 +46,38 @@ export function OptionsApp() {
     }
   }, []);
 
-  const loadHistory = useCallback(async () => {
+  const loadLocalHistory = useCallback(async () => {
     setHistoryLoading(true);
     try {
-      const list = await sendUi({ type: 'history.list', limit: 80 });
+      const list = await sendUi({ type: 'history.list', limit: 80, localOnly: true });
       setHistory(list);
+      setHistoryLocalOnly(true);
       setHistoryError(null);
     } catch (e) {
-      setHistoryError(getErrorMessage(e, '加载提交历史失败'));
+      setHistory(null);
+      setHistoryLocalOnly(true);
+      setHistoryError(getErrorMessage(e, '加载本地提交缓存失败'));
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
+
+  const loadRemoteHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    try {
+      const list = await sendUi({ type: 'history.list', limit: 80, localOnly: false });
+      setHistory(list);
+      setHistoryLocalOnly(false);
+      setHistoryError(null);
+    } catch (e) {
+      setHistoryError(getErrorMessage(e, '刷新远端提交历史失败'));
+      try {
+        const localList = await sendUi({ type: 'history.list', limit: 80, localOnly: true });
+        setHistory((prev) => (prev && prev.length > 0 ? prev : localList));
+      } catch {
+        setHistory((prev) => prev ?? []);
+      }
+      setHistoryLocalOnly(true);
     } finally {
       setHistoryLoading(false);
     }
@@ -116,14 +141,14 @@ export function OptionsApp() {
   const baseCommitKey = state?.branch.baseCommitIds.join(',') ?? '';
 
   useEffect(() => {
-    void loadHistory();
+    void loadLocalHistory();
   }, [
     baseCommitKey,
     state?.sync.lastReport?.commitId,
     state?.settings.backendType,
     state?.settings.localRepoId,
     state?.settings.weiyunBinding?.repoId,
-    loadHistory,
+    loadLocalHistory,
   ]);
 
   useEffect(() => {
@@ -155,8 +180,13 @@ export function OptionsApp() {
         setTopNotice(noticeFromReport(report, confirmLargeDelete ? '确认删除后同步' : '立即同步'));
       }
       await refreshState();
-      if (report.status === 'pushed' || report.status === 'pulled' || report.status === 'ok') {
-        void loadHistory();
+      if (
+        report.status === 'pushed' ||
+        report.status === 'pulled' ||
+        report.status === 'ok' ||
+        report.status === 'noop'
+      ) {
+        void loadLocalHistory();
       }
     } catch (e) {
       setTopNotice({ tone: 'danger', title: '同步失败', text: getErrorMessage(e) });
@@ -278,7 +308,7 @@ export function OptionsApp() {
               <OnboardingSection
                 state={state}
                 onRefreshState={refreshState}
-                onRefreshHistory={loadHistory}
+                onRefreshHistory={loadLocalHistory}
                 onNavigate={navigateTo}
                 onOpenConflicts={openConflicts}
               />
@@ -287,7 +317,9 @@ export function OptionsApp() {
                 items={history}
                 loading={historyLoading}
                 error={historyError}
-                onRefresh={loadHistory}
+                isLocalOnly={historyLocalOnly}
+                onRefresh={loadRemoteHistory}
+                onDismissError={() => setHistoryError(null)}
                 onStateChanged={refreshState}
               />
               <BackupSection

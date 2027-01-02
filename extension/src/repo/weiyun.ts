@@ -11,6 +11,68 @@ import { filenameToHashId, idToJsonFilename } from './types';
 const HASH_ID_RE = /^[0-9a-f]{64}$/;
 const FORMAT_COPY_RE = /^format\(\d+\)\.json$/;
 const formatRepoIdByFileId = new Map<string, string>();
+const FORMAT_REPO_ID_STORAGE_KEY = 'weiyunFormatRepoIdByFileId';
+
+function getLocalStorageArea(): {
+  get: (keys: string) => Promise<Record<string, unknown>>;
+  set: (items: Record<string, unknown>) => Promise<void>;
+} | null {
+  try {
+    if (
+      typeof chrome !== 'undefined' &&
+      chrome.storage &&
+      chrome.storage.local &&
+      typeof chrome.storage.local.get === 'function' &&
+      typeof chrome.storage.local.set === 'function'
+    ) {
+      return chrome.storage.local;
+    }
+  } catch {
+    // Non-extension runtime.
+  }
+  return null;
+}
+
+async function getCachedFormatRepoId(fileId: string): Promise<string | null> {
+  if (!fileId) return null;
+  const inMem = formatRepoIdByFileId.get(fileId);
+  if (inMem) return inMem;
+  const area = getLocalStorageArea();
+  if (!area) return null;
+  try {
+    const res = await area.get(FORMAT_REPO_ID_STORAGE_KEY);
+    const stored = res?.[FORMAT_REPO_ID_STORAGE_KEY];
+    const hit = stored && typeof stored === 'object' ? (stored as Record<string, unknown>)[fileId] : undefined;
+    if (typeof hit === 'string' && hit) {
+      formatRepoIdByFileId.set(fileId, hit);
+      return hit;
+    }
+  } catch {
+    // Cache lookup is best-effort.
+  }
+  return null;
+}
+
+async function rememberFormatRepoId(fileId: string, repoId: string): Promise<void> {
+  if (!fileId || !repoId) return;
+  formatRepoIdByFileId.set(fileId, repoId);
+  const area = getLocalStorageArea();
+  if (!area) return;
+  try {
+    const res = await area.get(FORMAT_REPO_ID_STORAGE_KEY);
+    const prev = res?.[FORMAT_REPO_ID_STORAGE_KEY];
+    const stored = prev && typeof prev === 'object' ? (prev as Record<string, string>) : {};
+    const merged: Record<string, string> = { ...stored, [fileId]: repoId };
+    const keys = Object.keys(merged);
+    const next =
+      keys.length > 64
+        ? Object.fromEntries(keys.slice(keys.length - 64).map((k) => [k, merged[k]]))
+        : merged;
+    await area.set({ [FORMAT_REPO_ID_STORAGE_KEY]: next });
+  } catch {
+    // Cache persistence is best-effort.
+  }
+}
 
 export interface WeiyunFileEntry {
   fileId: string;
@@ -186,7 +248,7 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
 
     if (exact.length) {
       const fmtFileId = String(exact[0].fileId ?? '');
-      const cachedRepoId = fmtFileId ? formatRepoIdByFileId.get(fmtFileId) : undefined;
+      const cachedRepoId = fmtFileId ? await getCachedFormatRepoId(fmtFileId) : null;
       if (cachedRepoId) {
         repoId = cachedRepoId;
       } else {
@@ -197,7 +259,7 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
           if (err instanceof BridgeRpcError) throw err;
           throw new BridgeRpcError('云端 format.json 不是合法 JSON', ERROR_KINDS.mcpError);
         }
-        if (fmtFileId) formatRepoIdByFileId.set(fmtFileId, repoId);
+        if (fmtFileId) await rememberFormatRepoId(fmtFileId, repoId);
       }
       await this.cleanupFormatCopies(files, rootDir.key);
     } else {
@@ -227,7 +289,7 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
         if (err instanceof BridgeRpcError) throw err;
         throw new BridgeRpcError('云端 format.json 不是合法 JSON', ERROR_KINDS.mcpError);
       }
-      if (exact[0].fileId) formatRepoIdByFileId.set(String(exact[0].fileId), repoId);
+      if (exact[0].fileId) await rememberFormatRepoId(String(exact[0].fileId), repoId);
       await this.cleanupFormatCopies(files, rootDir.key);
     }
 

@@ -50,6 +50,7 @@ export interface MetaState {
   lastError: string | null;
   lastErrorKind: string | null;
   autoPausedUntil: number;
+  rateLimitCooldownUntil: number;
   repoId: string | null;
   onboardedRepoIds: string[];
   notifiedConflictKey: string | null;
@@ -77,6 +78,7 @@ export const DEFAULT_META: MetaState = {
   lastError: null,
   lastErrorKind: null,
   autoPausedUntil: 0,
+  rateLimitCooldownUntil: 0,
   repoId: null,
   onboardedRepoIds: [],
   notifiedConflictKey: null,

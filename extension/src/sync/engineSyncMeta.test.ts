@@ -291,7 +291,7 @@ afterEach(() => {
 });
 
 describe('engine lastSyncAt 只记成功同步与限流冷却', () => {
-  it('rate-limited 失败：lastSyncAt 不变、写友好 lastError/lastErrorKind、10 分钟 autoPausedUntil、60 秒手动 0 网络熔断', async () => {
+  it('rate-limited 失败：lastSyncAt 不变、10 分钟冷却，手动/自动/关闭横幅后均 0 网络拦截', async () => {
     seedChromeBookmarks(2);
     h.kv.set('meta', { lastSyncAt: 1_000_000, lastError: null, lastErrorKind: null, autoPausedUntil: 0 });
     h.handlers.fetchSnapshot = null;
@@ -304,7 +304,7 @@ describe('engine lastSyncAt 只记成功同步与限流冷却', () => {
     expect(r1.status).toBe('error');
     expect(r1.ok).toBe(false);
     expect(r1.message).toBe(
-      '腾讯微云请求频率超限（190054），已临时暂停自动同步冷却；请几分钟后手动重试，或考虑增大同步间隔。',
+      '腾讯微云下载取链接口请求频率超限（190054），已进入 10 分钟静默冷却；冷却期内不会发送下载取链请求，请等待冷却结束后再同步。',
     );
     expect(r1.message).not.toContain('type:business');
 
@@ -313,15 +313,17 @@ describe('engine lastSyncAt 只记成功同步与限流冷却', () => {
     expect(m1.lastErrorKind).toBe('rate-limited');
     expect(m1.lastError).toBe(r1.message);
     expect(Number(m1.autoPausedUntil)).toBeGreaterThan(Date.now() + 9 * 60 * 1000);
+    expect(Number(m1.rateLimitCooldownUntil)).toBeGreaterThan(Date.now() + 9 * 60 * 1000);
 
     const readyCallsAfterFirst = h.counters.ensureReady;
     const refCallsAfterFirst = h.counters.listRefIds;
 
-    // 10 分钟自动冷却内 alarm 触发：0 远端调用，不改 lastSyncAt / lastError
+    // 10 分钟冷却内 alarm 触发：0 远端调用，不改 lastSyncAt / lastError
     const rAlarm = await engine.runSync('alarm');
     expect(rAlarm.status).toBe('paused');
     expect(rAlarm.ok).toBe(false);
-    expect(rAlarm.message).toBe('微云请求频率超限冷却中，自动同步已临时暂停，请稍后再试');
+    expect(rAlarm.message).toContain('微云请求频率超限冷却中');
+    expect(rAlarm.message).toContain('剩余约');
     expect(h.counters.ensureReady).toBe(readyCallsAfterFirst);
     expect(h.counters.listRefIds).toBe(refCallsAfterFirst);
     const mAlarm = await getStoredMeta();
@@ -329,14 +331,24 @@ describe('engine lastSyncAt 只记成功同步与限流冷却', () => {
     expect(mAlarm.lastError).toBe(r1.message);
     expect(mAlarm.lastReport).toMatchObject({ status: 'error' });
 
-    // 60 秒手动熔断内手动触发：0 远端调用，返回 paused 友好提示
+    // 10 分钟冷却内手动触发（即使过了旧版 60 秒）：同样 0 远端调用、返回 paused 带剩余分钟提示
     const rManual2 = await engine.runSync('manual', { confirmLargeDelete: true });
     expect(rManual2.status).toBe('paused');
     expect(rManual2.ok).toBe(false);
-    expect(rManual2.message).toBe('刚触发微云频率限制，请冷却约 1 分钟后再手动重试（本次未发起网络请求）');
+    expect(rManual2.message).toContain('剩余约');
+    expect(rManual2.message).toContain('本次未发起微云网络请求');
     expect(h.counters.ensureReady).toBe(readyCallsAfterFirst);
     expect(h.counters.listRefIds).toBe(refCallsAfterFirst);
     expect((await getStoredMeta()).lastSyncAt).toBe(1_000_000);
+
+    // 模拟用户关闭横幅（清除 lastError/lastErrorKind）：冷却标记仍在，手动重试依然 0 网络 paused
+    const { saveMeta } = await import('../storage/db');
+    await saveMeta({ lastError: null, lastErrorKind: null });
+    const rAfterDismiss = await engine.runSync('manual');
+    expect(rAfterDismiss.status).toBe('paused');
+    expect(rAfterDismiss.message).toContain('剩余约');
+    expect(h.counters.ensureReady).toBe(readyCallsAfterFirst);
+    expect(h.counters.listRefIds).toBe(refCallsAfterFirst);
   });
 
   it('限流冷却过期后干净 noop 成功会更新 lastSyncAt 并清除 lastError / autoPausedUntil', async () => {
@@ -479,5 +491,242 @@ describe('engine lastSyncAt 只记成功同步与限流冷却', () => {
     const d2 = await cached.ensureReady();
     expect(d1).toBe(d2);
     expect(innerCalls).toBe(1);
+  });
+});
+
+
+describe('onboarding.preview 与 listHistory 不再假报远端 0 或静默缓存兜底', () => {
+  function makeLocalCachedCommit() {
+    return createCommit({
+      parents: [],
+      treeHash: computeTreeHash({ nodes: {} }),
+      createdAt: 1_700_000_000_000,
+      author: { clientId: 'local-dev', label: 'local' },
+      message: 'local cached commit',
+    });
+  }
+
+  it('getOnboardingPreview：listCommitIds 抛 rate-limited 时不吞成 0，返回 remoteError 且不推荐 local-wins、不改 kv needsOnboarding', async () => {
+    seedChromeBookmarks(2);
+    h.kv.set('needsOnboarding', true);
+    h.handlers.listCommitIds = async () => {
+      throw new BridgeRpcError('微云请求频率超限（190054），客户端冷却中', 'rate-limited', 190054);
+    };
+
+    const engine = await loadEngine();
+    const preview = await engine.getOnboardingPreview();
+
+    expect(typeof preview.remoteError).toBe('string');
+    expect(preview.remoteError!.length).toBeGreaterThan(0);
+    expect(preview.remoteError).toContain('190054');
+    expect(preview.needsOnboarding).toBe(false);
+    expect(preview.recommendedMode).not.toBe('local-wins');
+    expect(preview.recommendedMode).toBe('remote-wins');
+    expect(preview.reason).toContain('读取远端仓库信息失败');
+    expect(h.kv.get('needsOnboarding')).toBe(true);
+  });
+
+  it('getOnboardingPreview：ensureReady 抛 quota-exhausted 时 remoteError 非空且不推荐 local-wins', async () => {
+    seedChromeBookmarks(0);
+    h.handlers.ensureReady = async () => {
+      throw new BridgeRpcError('今日额度已用完', 'quota-exhausted', 117401);
+    };
+
+    const engine = await loadEngine();
+    const preview = await engine.getOnboardingPreview();
+    expect(preview.remoteError).toContain('额度');
+    expect(preview.needsOnboarding).toBe(false);
+    expect(preview.recommendedMode).not.toBe('local-wins');
+  });
+
+  it('getOnboardingPreview：远端读取成功时 remoteError 为空；远端为空正常推荐 local-wins，有 tip 正常 needsOnboarding', async () => {
+    seedChromeBookmarks(2);
+    let engine = await loadEngine();
+    const emptyPreview = await engine.getOnboardingPreview();
+    expect(emptyPreview.remoteError).toBeUndefined();
+    expect(emptyPreview.remoteCommitCount).toBe(0);
+    expect(emptyPreview.remoteTipCount).toBe(0);
+    expect(emptyPreview.recommendedMode).toBe('local-wins');
+
+    const nodes = {};
+    const treeHash = computeTreeHash({ nodes });
+    const tip: Commit = createCommit({
+      parents: [],
+      treeHash,
+      createdAt: Date.now(),
+      author: { clientId: 'remote-dev', label: 'remote' },
+      message: 'remote tip',
+    });
+    h.handlers.listRefIds = async () => [tip.id];
+    h.handlers.fetchCommits = async (ids: string[]) => ({
+      commits: ids.includes(tip.id) ? [tip] : [],
+      missingIds: ids.filter((i) => i !== tip.id),
+      errors: [],
+    });
+    h.handlers.fetchSnapshot = async () => ({ nodes });
+
+    vi.resetModules();
+    engine = await loadEngine();
+    const tipPreview = await engine.getOnboardingPreview();
+    expect(tipPreview.remoteError).toBeUndefined();
+    expect(tipPreview.remoteTipCount).toBe(1);
+    expect(tipPreview.needsOnboarding).toBe(true);
+    expect(tipPreview.recommendedMode).not.toBe('local-wins');
+  });
+
+  it('listHistory：远端 listRefIds 抛 rate-limited 时 rejects，不返回本地缓存 commit 冒充成功', async () => {
+    const cached = makeLocalCachedCommit();
+    h.commits.set(cached.id, JSON.parse(JSON.stringify(cached)));
+    h.handlers.listRefIds = async () => {
+      throw new BridgeRpcError('微云请求频率超限（190054）', 'rate-limited', 190054);
+    };
+
+    const engine = await loadEngine();
+    await expect(engine.listHistory(80)).rejects.toMatchObject({
+      kind: 'rate-limited',
+      code: 190054,
+    });
+  });
+
+  it('listHistory：ensureReady 抛 quota-exhausted 或 ensureCommits 内 fetchCommits 抛 rate-limited 时均向上抛', async () => {
+    const cached = makeLocalCachedCommit();
+    h.commits.set(cached.id, JSON.parse(JSON.stringify(cached)));
+
+    h.handlers.ensureReady = async () => {
+      throw new BridgeRpcError('额度用完', 'quota-exhausted', 117401);
+    };
+    let engine = await loadEngine();
+    await expect(engine.listHistory(80)).rejects.toMatchObject({ kind: 'quota-exhausted' });
+
+    h.handlers.ensureReady = null;
+    const remoteTip = createCommit({
+      parents: [],
+      treeHash: computeTreeHash({ nodes: {} }),
+      createdAt: 1_700_000_100_000,
+      author: { clientId: 'remote-dev', label: 'remote' },
+      message: 'uncached remote tip',
+    });
+    h.handlers.listRefIds = async () => [remoteTip.id];
+    h.handlers.fetchCommits = async () => {
+      throw new BridgeRpcError('微云请求频率超限（190054）', 'rate-limited', 190054);
+    };
+
+    vi.resetModules();
+    engine = await loadEngine();
+    await expect(engine.listHistory(80)).rejects.toMatchObject({ kind: 'rate-limited' });
+  });
+
+  it('listHistory：非 fatal 普通后端错误仍回退到本地 IndexedDB 缓存列表', async () => {
+    const cached = makeLocalCachedCommit();
+    h.commits.set(cached.id, JSON.parse(JSON.stringify(cached)));
+    h.handlers.listRefIds = async () => {
+      throw new BridgeRpcError('普通服务异常（代码=50001）', 'mcp-error', 50001);
+    };
+
+    const engine = await loadEngine();
+    const list = await engine.listHistory(80);
+    expect(list.map((item) => item.id)).toEqual([cached.id]);
+  });
+
+  it('getDiagnostics 保留原有字段并新增 lastReport 与 weiyunCallStats', async () => {
+    h.kv.set('meta', {
+      lastSyncAt: 123456789,
+      lastError: 'boom',
+      lastErrorKind: 'mcp-error',
+      lastReport: { ok: false, status: 'error', message: '上次同步失败详情', finishedAt: 123456790 },
+    });
+    const engine = await loadEngine();
+    const diag = await engine.getDiagnostics();
+    expect(diag.lastSyncAt).toBe(123456789);
+    expect(diag.lastError).toBe('boom');
+    expect(diag.lastErrorKind).toBe('mcp-error');
+    expect(diag.lastReport).toMatchObject({ status: 'error', message: '上次同步失败详情' });
+    expect(diag.profileLabel).toBeDefined();
+    expect(diag.clientId).toBeDefined();
+    const stats = diag.weiyunCallStats as Record<string, unknown>;
+    expect(stats).toBeDefined();
+    expect(typeof stats.callsByTool).toBe('object');
+    expect(typeof stats.errorsByTool).toBe('object');
+    expect(typeof stats.rateLimitByTool).toBe('object');
+    expect(typeof stats.cooldownBlockedCalls).toBe('number');
+  });
+});
+
+describe('localOnly 零网络本地视图与限流冷却期所有远端入口统一熔断', () => {
+  it('getOnboardingPreview({localOnly:true}) 与 listHistory(...,{localOnly:true}) 0 远端调用且历史不打假 HEAD 徽标', async () => {
+    seedChromeBookmarks(4);
+    h.kv.set('needsOnboarding', true);
+    const cached = createCommit({
+      parents: [],
+      treeHash: computeTreeHash({ nodes: {} }),
+      createdAt: 1_700_000_000_000,
+      author: { clientId: 'local-dev', label: 'local' },
+      message: 'local cached commit only',
+    });
+    h.commits.set(cached.id, JSON.parse(JSON.stringify(cached)));
+
+    h.handlers.ensureReady = async () => {
+      throw new Error('localOnly 不应调用 ensureReady');
+    };
+    h.handlers.listRefIds = async () => {
+      throw new Error('localOnly 不应调用 listRefIds');
+    };
+    h.handlers.listCommitIds = async () => {
+      throw new Error('localOnly 不应调用 listCommitIds');
+    };
+
+    const engine = await loadEngine();
+    const preview = await engine.getOnboardingPreview({ localOnly: true });
+    expect(preview.remoteLoaded).toBe(false);
+    expect(preview.remoteError).toBeUndefined();
+    expect(preview.localBookmarkCount).toBe(4);
+    expect(preview.needsOnboarding).toBe(true);
+    expect(h.kv.get('needsOnboarding')).toBe(true);
+
+    const hist = await engine.listHistory(80, { localOnly: true });
+    expect(hist.map((it) => it.id)).toEqual([cached.id]);
+    expect(hist[0].isCurrentTip).toBe(false);
+    expect(h.counters.ensureReady).toBe(0);
+    expect(h.counters.listRefIds).toBe(0);
+    expect(h.counters.listCommitIds ?? 0).toBe(0);
+  });
+
+  it('rateLimitCooldownUntil 未到期时：预览远端读取、远端历史刷新、首次接入与手动同步全部 0 远端调用', async () => {
+    seedChromeBookmarks(2);
+    h.kv.set('meta', {
+      rateLimitCooldownUntil: Date.now() + 5 * 60 * 1000,
+      autoPausedUntil: Date.now() + 5 * 60 * 1000,
+      lastErrorKind: null,
+      lastError: null,
+    });
+    h.handlers.ensureReady = async () => {
+      throw new Error('冷却期内不应调用 ensureReady');
+    };
+    h.handlers.listRefIds = async () => {
+      throw new Error('冷却期内不应调用 listRefIds');
+    };
+
+    const engine = await loadEngine();
+    const preview = await engine.getOnboardingPreview();
+    expect(preview.remoteLoaded).toBe(false);
+    expect(typeof preview.remoteError).toBe('string');
+    expect(preview.remoteError!).toContain('剩余约');
+    expect(preview.recommendedMode).toBe('remote-wins');
+
+    await expect(engine.listHistory(80)).rejects.toMatchObject({
+      kind: 'rate-limited',
+      code: 190054,
+    });
+
+    const rOb = await engine.runOnboarding('smart-merge');
+    expect(rOb.status).toBe('paused');
+    expect(rOb.ok).toBe(false);
+    expect(rOb.message).toContain('剩余约');
+
+    const rSync = await engine.runSync('manual');
+    expect(rSync.status).toBe('paused');
+
+    expect(h.counters.ensureReady).toBe(0);
+    expect(h.counters.listRefIds).toBe(0);
   });
 });

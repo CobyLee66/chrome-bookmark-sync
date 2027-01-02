@@ -50,11 +50,13 @@ export function OnboardingSection(props: {
   const [backingUp, setBackingUp] = useState(false);
   const seqRef = useRef(0);
 
-  const loadPreview = useCallback(async () => {
+  const loadPreview = useCallback(async (localOnly = false) => {
     const seq = ++seqRef.current;
     setPreviewLoading(true);
     try {
-      const res = await sendUi({ type: 'onboarding.preview' });
+      const res = await sendUi(
+        localOnly ? { type: 'onboarding.preview', localOnly: true } : { type: 'onboarding.preview' },
+      );
       if (seq === seqRef.current) {
         setPreview(res);
         setPreviewError(null);
@@ -77,7 +79,7 @@ export function OnboardingSection(props: {
   ].join('|');
 
   useEffect(() => {
-    void loadPreview();
+    void loadPreview(true);
   }, [previewDepsKey, loadPreview]);
 
   const handleBackup = async () => {
@@ -116,7 +118,7 @@ export function OnboardingSection(props: {
       setNotice({ tone: 'danger', title: '首次接入失败', text: getErrorMessage(e) });
     } finally {
       setRunningMode(null);
-      await Promise.allSettled([onRefreshState(), onRefreshHistory(), loadPreview()]);
+      await Promise.allSettled([onRefreshState(), onRefreshHistory(), loadPreview(true)]);
     }
   };
 
@@ -130,7 +132,7 @@ export function OnboardingSection(props: {
       setNotice({ tone: 'danger', text: getErrorMessage(e) });
     } finally {
       setConfirmBusy(false);
-      await Promise.allSettled([onRefreshState(), onRefreshHistory(), loadPreview()]);
+      await Promise.allSettled([onRefreshState(), onRefreshHistory(), loadPreview(true)]);
     }
   };
 
@@ -146,7 +148,7 @@ export function OnboardingSection(props: {
           type="button"
           className="btn btn-secondary"
           disabled={previewLoading}
-          onClick={() => void loadPreview()}
+          onClick={() => void loadPreview(false)}
         >
           {previewLoading ? <Spinner size="sm" /> : null}
           刷新预览
@@ -156,6 +158,12 @@ export function OnboardingSection(props: {
       {previewError ? (
         <Banner tone="warning" title="加载接入预览失败" onClose={() => setPreviewError(null)}>
           {previewError}
+        </Banner>
+      ) : null}
+
+      {preview?.remoteError ? (
+        <Banner tone="danger" title="读取远端仓库失败（远端统计暂不可用）">
+          {preview.remoteError}
         </Banner>
       ) : null}
 
@@ -206,22 +214,43 @@ export function OnboardingSection(props: {
           <h3 className="compare-col-title">远端仓库历史</h3>
           <div className="compare-metrics">
             <div className="metric-box">
-              <div className="metric-num">{preview ? preview.remoteBookmarkCount : '—'}</div>
+              <div className="metric-num">
+                {preview && preview.remoteLoaded !== false && !preview.remoteError
+                  ? preview.remoteBookmarkCount
+                  : '—'}
+              </div>
               <div className="metric-label">书签数</div>
             </div>
             <div className="metric-box">
-              <div className="metric-num">{preview ? preview.remoteFolderCount : '—'}</div>
+              <div className="metric-num">
+                {preview && preview.remoteLoaded !== false && !preview.remoteError
+                  ? preview.remoteFolderCount
+                  : '—'}
+              </div>
               <div className="metric-label">文件夹数</div>
             </div>
             <div className="metric-box">
-              <div className="metric-num">{preview ? preview.remoteCommitCount : '—'}</div>
+              <div className="metric-num">
+                {preview && preview.remoteLoaded !== false && !preview.remoteError
+                  ? preview.remoteCommitCount
+                  : '—'}
+              </div>
               <div className="metric-label">Commit 数</div>
             </div>
             <div className="metric-box">
-              <div className="metric-num">{preview ? preview.remoteTipCount : '—'}</div>
+              <div className="metric-num">
+                {preview && preview.remoteLoaded !== false && !preview.remoteError
+                  ? preview.remoteTipCount
+                  : '—'}
+              </div>
               <div className="metric-label">分支 Tip 数</div>
             </div>
           </div>
+          {preview && preview.remoteLoaded === false && !preview.remoteError && repoConfigured ? (
+            <div className="text-xs text-secondary" style={{ marginTop: '4px' }}>
+              远端统计尚未加载（本机预览不消耗微云请求），点「刷新预览」读取
+            </div>
+          ) : null}
           {preview?.repoId ? (
             <div className="text-xs text-secondary mono" title={preview.repoId}>
               远端 repoId：{shortHash(preview.repoId, 12)}
@@ -249,7 +278,16 @@ export function OnboardingSection(props: {
 
       <div className="mode-grid">
         {MODES.map((m) => {
-          const recommended = preview?.recommendedMode === m.mode;
+          const hasRemoteError = Boolean(preview?.remoteError);
+          const remoteReady = Boolean(
+            preview && preview.remoteLoaded !== false && !preview.remoteError,
+          );
+          const recommended = Boolean(
+            remoteReady &&
+              preview &&
+              (preview.needsOnboarding || preview.remoteTipCount === 0) &&
+              preview.recommendedMode === m.mode,
+          );
           return (
             <div key={m.mode} className={`mode-card${recommended ? ' mode-recommended' : ''}`}>
               <h3 className="mode-card-title">
@@ -262,8 +300,14 @@ export function OnboardingSection(props: {
                 <button
                   type="button"
                   className={`btn btn-block ${recommended || m.mode === 'remote-wins' ? 'btn-primary' : 'btn-secondary'}`}
-                  disabled={!repoConfigured || runningMode !== null}
-                  title={!repoConfigured ? '请先在上方配置并绑定仓库' : undefined}
+                  disabled={!repoConfigured || runningMode !== null || hasRemoteError}
+                  title={
+                    hasRemoteError
+                      ? '远端仓库读取失败，请先解决连接或限流问题再执行接入'
+                      : !repoConfigured
+                        ? '请先在上方配置并绑定仓库'
+                        : undefined
+                  }
                   onClick={() => void handleRun(m.mode)}
                 >
                   {runningMode === m.mode ? <Spinner size="sm" /> : null}

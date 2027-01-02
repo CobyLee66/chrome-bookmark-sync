@@ -302,7 +302,12 @@ async function handleUiRequest(msg: UiRequest): Promise<UiResultMap[UiRequest['t
         pullIntervalMinutes: wasWeiyun ? settings.pullIntervalMinutes : 5,
         autoPushDebounceSeconds: wasWeiyun ? settings.autoPushDebounceSeconds : 30,
       });
-      await saveMeta({ autoPausedUntil: 0, lastError: null, lastErrorKind: null });
+      await saveMeta({
+        autoPausedUntil: 0,
+        rateLimitCooldownUntil: 0,
+        lastError: null,
+        lastErrorKind: null,
+      });
       await kvSet('needsOnboarding', false);
       await refreshAlarms();
       return respond('repo.bindWeiyun', {
@@ -325,11 +330,14 @@ async function handleUiRequest(msg: UiRequest): Promise<UiResultMap[UiRequest['t
     case 'conflicts.resolve':
       return respond('conflicts.resolve', await runResolveConflicts(msg.decisions));
     case 'onboarding.preview':
-      return respond('onboarding.preview', await getOnboardingPreview());
+      return respond('onboarding.preview', await getOnboardingPreview({ localOnly: msg.localOnly === true }));
     case 'onboarding.run':
       return respond('onboarding.run', await runOnboarding(msg.mode));
     case 'history.list':
-      return respond('history.list', await listHistory(msg.limit));
+      return respond(
+        'history.list',
+        await listHistory(msg.limit, { localOnly: msg.localOnly === true }),
+      );
     case 'history.diff':
       return respond('history.diff', await getHistoryDiff(msg.commitId));
     case 'history.rollback':

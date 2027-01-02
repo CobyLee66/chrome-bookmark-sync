@@ -70,6 +70,7 @@ const openMocks: MockWeiyunHandle[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   while (openMocks.length) {
     const m = openMocks.pop();
     await m?.close().catch(() => undefined);
@@ -320,5 +321,76 @@ describe('微云服务端 limit 1–50 真实约束回归（防 limit:100 漏到
       const text = await resp.text();
       expect(text).toContain('limit must be between 1 and 50');
     }
+  });
+});
+
+
+describe('上传通道 len=0 重新预上传真实多轮回传回归', () => {
+  it('3MB 跨 6 个分片（mock 第 3 次数据分片返回 len=0）多轮预上传后下载逐字节一致', async () => {
+    const token = freshToken();
+    const mock = await startFreshMock(token);
+    const client = makeClient(token, mock.url, { minCallIntervalMs: 0 });
+    const dir = await client.ensureDir('LenZeroMultiRoundRepo');
+
+    const bytes3m = randomBytes(3 * 1024 * 1024);
+    const up = await client.uploadBytes(bytes3m, {
+      parentDirKey: dir.key,
+      parentKey: dir.parentKey,
+      remoteName: 'rand-3m-multi-round.bin',
+    });
+    expect(up.fileId).toBeTruthy();
+    expect(up.fileSize).toBe(bytes3m.byteLength);
+    expect(up.renamed).toBe(false);
+
+    // 3MB = 6 个 512KiB 分片：通道中途遇 len=0 必须触发额外预上传轮次（>2 次预上传请求）。
+    expect(mock.stats.toolCalls['weiyun.upload']).toBeGreaterThan(2);
+
+    const back = await client.downloadFileBytes(
+      { fileId: up.fileId, fileName: up.filename, fileSize: up.fileSize },
+      dir.key,
+    );
+    expect(Buffer.from(back).equals(bytes3m)).toBe(true);
+    expect(mock.stats.securityViolations).toBe(0);
+  });
+});
+
+describe('WeiyunRepoBackend format.json repoId 持久缓存（跨 SW 重启）', () => {
+  it('首次 ensureReady 记录 fileId→repoId 到 storage.local，模块重载后二次 ensureReady 0 次 weiyun.download', async () => {
+    const store = new Map<string, unknown>();
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: async (key: string) => ({ [key]: store.get(key) }),
+          set: async (items: Record<string, unknown>) => {
+            for (const [k, v] of Object.entries(items)) store.set(k, v);
+          },
+        },
+      },
+    });
+
+    const token = freshToken();
+    const mock = await startFreshMock(token);
+    vi.resetModules();
+    const { WeiyunRepoBackend: R1 } = await import('../repo/weiyun');
+    const opts = {
+      downloadWithCookie: nodeFetchWithCookie,
+      sleep: async () => {},
+      minCallIntervalMs: 0,
+    };
+    const r1 = new R1(token, 'FormatCacheRepo', mock.url, null, opts);
+    const d1 = await r1.ensureReady();
+    expect(d1.repoId).toBeTruthy();
+    const dlFirst = mock.stats.toolCalls['weiyun.download'] ?? 0;
+    expect(dlFirst).toBe(1);
+    const storedMap = store.get('weiyunFormatRepoIdByFileId') as Record<string, string>;
+    expect(storedMap && Object.values(storedMap).includes(d1.repoId)).toBe(true);
+
+    vi.resetModules();
+    const { WeiyunRepoBackend: R2 } = await import('../repo/weiyun');
+    const r2 = new R2(token, 'FormatCacheRepo', mock.url, r1.getBinding(), opts);
+    mock.stats.resetCounters();
+    const d2 = await r2.ensureReady();
+    expect(d2.repoId).toBe(d1.repoId);
+    expect(mock.stats.toolCalls['weiyun.download'] ?? 0).toBe(0);
   });
 });

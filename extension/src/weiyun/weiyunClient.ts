@@ -10,15 +10,157 @@ export { WEIYUN_BLOCK_SIZE };
 
 export const DEFAULT_WEIYUN_ENDPOINT = 'https://www.weiyun.com/api/v3/mcpserver';
 export const DOWNLOAD_LINK_TTL_MS = 240_000;
-export const DOWNLOAD_PREFETCH_BATCH_SIZE = 50;
+export const DOWNLOAD_PREFETCH_BATCH_SIZE = 20;
 export const DEFAULT_TIMEOUT_MS = 120_000;
-export const WEIYUN_RATE_LIMIT_CLIENT_COOLDOWN_MS = 60_000;
+export const WEIYUN_RATE_LIMIT_CLIENT_COOLDOWN_MS = 10 * 60_000;
 export const WEIYUN_LIST_CACHE_TTL_MS = 5_000;
+export const WEIYUN_DEFAULT_MIN_CALL_INTERVAL_MS = 200;
+export const WEIYUN_UPLOAD_MAX_ROUNDS = 50;
 // Real Weiyun server rejects limit outside [1, 50] instead of clamping ("limit must be between 1 and 50").
 export const WEIYUN_LIST_PAGE_LIMIT = 50;
 
+export interface WeiyunCallStats {
+  startedAt: number;
+  callsByTool: Record<string, number>;
+  errorsByTool: Record<string, number>;
+  rateLimitByTool: Record<string, number>;
+  cooldownBlockedCalls: number;
+  cooldownUntil: number;
+  lastFailure: {
+    tool: string;
+    kind: string;
+    code: number | null;
+    at: number;
+    message: string;
+  } | null;
+}
+
+function createEmptyCallStats(): WeiyunCallStats {
+  return {
+    startedAt: Date.now(),
+    callsByTool: {},
+    errorsByTool: {},
+    rateLimitByTool: {},
+    cooldownBlockedCalls: 0,
+    cooldownUntil: 0,
+    lastFailure: null,
+  };
+}
+
+let callStatsState = createEmptyCallStats();
+
+export function getWeiyunCallStats(): WeiyunCallStats {
+  const now = Date.now();
+  let cooldownUntil = 0;
+  for (const until of rateLimitCooldownUntil.values()) {
+    if (until > now && until > cooldownUntil) cooldownUntil = until;
+  }
+  return {
+    startedAt: callStatsState.startedAt,
+    callsByTool: { ...callStatsState.callsByTool },
+    errorsByTool: { ...callStatsState.errorsByTool },
+    rateLimitByTool: { ...callStatsState.rateLimitByTool },
+    cooldownBlockedCalls: callStatsState.cooldownBlockedCalls,
+    cooldownUntil,
+    lastFailure: callStatsState.lastFailure ? { ...callStatsState.lastFailure } : null,
+  };
+}
+
+export function resetWeiyunCallStatsForTests(): void {
+  callStatsState = createEmptyCallStats();
+}
+
+function resolveExtensionVersion(): string {
+  try {
+    if (
+      typeof chrome !== 'undefined' &&
+      chrome.runtime &&
+      typeof chrome.runtime.getManifest === 'function'
+    ) {
+      const version = chrome.runtime.getManifest()?.version;
+      if (typeof version === 'string' && version.trim()) return version.trim();
+    }
+  } catch {
+    // Fall back below when chrome.runtime.getManifest is unavailable.
+  }
+  return '1.0.0';
+}
+
+function buildDefaultReqHeader(): { qua: string; version: string } {
+  const version = resolveExtensionVersion();
+  return { qua: `WINDOWS_10.0.0_BOOKMARK_SYNC_${version}`, version };
+}
+
 const RETRYABLE_BUSINESS_CODES = new Set([117406, 50000]);
 const rateLimitCooldownUntil = new Map<string, number>();
+const WEIYUN_COOLDOWN_STORAGE_KEY = 'weiyunRateLimitCooldownByToken';
+let cooldownHydrated = false;
+let cooldownHydratePromise: Promise<void> | null = null;
+
+function getChromeStorageLocal(): {
+  get: (keys: string) => Promise<Record<string, unknown>>;
+  set: (items: Record<string, unknown>) => Promise<void>;
+} | null {
+  try {
+    if (
+      typeof chrome !== 'undefined' &&
+      chrome.storage &&
+      chrome.storage.local &&
+      typeof chrome.storage.local.get === 'function' &&
+      typeof chrome.storage.local.set === 'function'
+    ) {
+      return chrome.storage.local;
+    }
+  } catch {
+    // Non-extension runtime or storage unavailable.
+  }
+  return null;
+}
+
+function persistRateLimitCooldowns(): void {
+  const area = getChromeStorageLocal();
+  if (!area) return;
+  const now = Date.now();
+  const obj: Record<string, number> = {};
+  for (const [fp, until] of rateLimitCooldownUntil.entries()) {
+    if (until > now) obj[fp] = until;
+  }
+  try {
+    void Promise.resolve(area.set({ [WEIYUN_COOLDOWN_STORAGE_KEY]: obj })).catch(() => undefined);
+  } catch {
+    // Storage persistence is best-effort.
+  }
+}
+
+async function hydrateRateLimitCooldowns(): Promise<void> {
+  if (cooldownHydrated) return;
+  if (!cooldownHydratePromise) {
+    cooldownHydratePromise = (async () => {
+      const area = getChromeStorageLocal();
+      if (area) {
+        try {
+          const res = await area.get(WEIYUN_COOLDOWN_STORAGE_KEY);
+          const stored = res?.[WEIYUN_COOLDOWN_STORAGE_KEY];
+          if (stored && typeof stored === 'object') {
+            const now = Date.now();
+            for (const [fp, rawUntil] of Object.entries(stored as Record<string, unknown>)) {
+              const until = Number(rawUntil);
+              if (Number.isFinite(until) && until > now && (rateLimitCooldownUntil.get(fp) ?? 0) < until) {
+                rateLimitCooldownUntil.set(fp, until);
+              }
+            }
+          }
+        } catch {
+          // Ignore storage read failures; fall back to in-memory cooldowns.
+        }
+      }
+      cooldownHydrated = true;
+    })();
+  }
+  await cooldownHydratePromise;
+}
+
+const sharedCallScheduleByToken = new Map<string, { nextAt: number }>();
 const sharedDirCaches = new Map<string, Map<string, DirInfo>>();
 const sharedRootPdirKeys = new Map<string, string>();
 const sharedListDirCaches = new Map<
@@ -123,6 +265,7 @@ export interface WeiyunClientOptions {
   endpoint?: string;
   timeoutMs?: number;
   uploadChannelConcurrency?: number;
+  minCallIntervalMs?: number;
   sleep?: (ms: number) => Promise<void>;
   downloadWithCookie?: DownloadWithCookieFn;
   fetchImpl?: typeof fetch;
@@ -207,6 +350,7 @@ export class WeiyunClient {
   readonly tokenFingerprint: string;
   readonly timeoutMs: number;
   readonly uploadChannelConcurrency: number;
+  readonly minCallIntervalMs: number;
 
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly downloadWithCookieFn: DownloadWithCookieFn;
@@ -255,8 +399,13 @@ export class WeiyunClient {
     this.timeoutMs = Math.max(1, Number(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
     this.uploadChannelConcurrency = Math.max(
       1,
-      Math.trunc(Number(opts.uploadChannelConcurrency ?? 4) || 4),
+      Math.trunc(Number(opts.uploadChannelConcurrency ?? 2) || 2),
     );
+    const rawInterval = opts.minCallIntervalMs ?? WEIYUN_DEFAULT_MIN_CALL_INTERVAL_MS;
+    const numericInterval = Number(rawInterval);
+    this.minCallIntervalMs = Number.isFinite(numericInterval)
+      ? Math.max(0, numericInterval)
+      : WEIYUN_DEFAULT_MIN_CALL_INTERVAL_MS;
     this.sleepFn = opts.sleep ?? defaultSleep;
     this.downloadWithCookieFn = opts.downloadWithCookie ?? this.fetchWithCookieViaDnr.bind(this);
     this.fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input, init));
@@ -383,7 +532,12 @@ export class WeiyunClient {
         this.tokenFingerprint,
         Date.now() + WEIYUN_RATE_LIMIT_CLIENT_COOLDOWN_MS,
       );
-      throw new BridgeRpcError('微云请求频率超限（190054）', ERROR_KINDS.rateLimited, 190054);
+      persistRateLimitCooldowns();
+      throw new BridgeRpcError(
+        '微云请求频率超限（190054），已进入本地冷却（剩余约 10 分钟），冷却期内不会发送微云请求以免延长限流',
+        ERROR_KINDS.rateLimited,
+        190054,
+      );
     }
     if (code === 117401) {
       throw new BridgeRpcError(
@@ -447,12 +601,37 @@ export class WeiyunClient {
   }
 
   private throwIfRateLimitCoolingDown(): void {
-    if (getWeiyunRateLimitCooldownRemainingMs(this.tokenFingerprint) > 0) {
+    const remainingMs = getWeiyunRateLimitCooldownRemainingMs(this.tokenFingerprint);
+    if (remainingMs > 0) {
+      callStatsState.cooldownBlockedCalls += 1;
+      const remainMin = Math.max(1, Math.ceil(remainingMs / 60_000));
       throw new BridgeRpcError(
-        '微云请求频率超限（190054），客户端冷却中',
+        `微云请求频率超限（190054），本地冷却中（剩余约 ${remainMin} 分钟），本次未发起网络请求以免延长限流`,
         ERROR_KINDS.rateLimited,
         190054,
       );
+    }
+  }
+
+  private async waitForCallSlot(): Promise<void> {
+    if (this.minCallIntervalMs <= 0) return;
+    this.throwIfRateLimitCoolingDown();
+    this.checkCancelled();
+    let state = sharedCallScheduleByToken.get(this.tokenFingerprint);
+    if (!state) {
+      state = { nextAt: 0 };
+      sharedCallScheduleByToken.set(this.tokenFingerprint, state);
+    }
+    const now = Date.now();
+    const startAt = Math.max(now, state.nextAt);
+    state.nextAt = startAt + this.minCallIntervalMs;
+    const delay = startAt - now;
+    if (delay > 0) {
+      this.throwIfRateLimitCoolingDown();
+      this.checkCancelled();
+      await this.sleep(delay);
+      this.throwIfRateLimitCoolingDown();
+      this.checkCancelled();
     }
   }
 
@@ -460,16 +639,51 @@ export class WeiyunClient {
     tool: string,
     args: Record<string, unknown> = {},
   ): Promise<Record<string, unknown>> {
+    try {
+      return await this.callToolInternal(tool, args);
+    } catch (err) {
+      const kind = err instanceof BridgeRpcError ? err.kind : 'unknown';
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const code =
+        err instanceof BridgeRpcError
+          ? (err.code ?? null)
+          : WeiyunClient.extractErrorCode(rawMessage);
+      callStatsState.errorsByTool[tool] = (callStatsState.errorsByTool[tool] ?? 0) + 1;
+      if (kind === ERROR_KINDS.rateLimited || code === 190054) {
+        callStatsState.rateLimitByTool[tool] = (callStatsState.rateLimitByTool[tool] ?? 0) + 1;
+      }
+      callStatsState.lastFailure = {
+        tool,
+        kind,
+        code,
+        at: Date.now(),
+        message: this.redact(rawMessage).slice(0, 200),
+      };
+      throw err;
+    }
+  }
+
+  private async callToolInternal(
+    tool: string,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
     let lastHttpStatus: number | null = null;
     let lastErrText = '';
+    const payloadArgs: Record<string, unknown> = {
+      ...args,
+      req_header: args.req_header ?? buildDefaultReqHeader(),
+    };
+    await hydrateRateLimitCooldowns();
     this.throwIfRateLimitCoolingDown();
 
     for (let attempt = 0; attempt < 4; attempt++) {
       this.throwIfRateLimitCoolingDown();
       this.checkCancelled();
+      await this.waitForCallSlot();
       const reqId = ++this.requestId;
       const { signal, cancel } = this.makeTimeoutSignal(this.timeoutMs);
       try {
+        callStatsState.callsByTool[tool] = (callStatsState.callsByTool[tool] ?? 0) + 1;
         const response = await this.fetchImpl(this.endpoint, {
           method: 'POST',
           headers: {
@@ -481,7 +695,7 @@ export class WeiyunClient {
             jsonrpc: '2.0',
             id: reqId,
             method: 'tools/call',
-            params: { name: tool, arguments: args },
+            params: { name: tool, arguments: payloadArgs },
           }),
           credentials: 'omit',
           signal,
@@ -960,10 +1174,15 @@ export class WeiyunClient {
     let finalFileId = '';
     let previousMinOffset: number | null = null;
     let repeated = 0;
-    const blockSize = WEIYUN_BLOCK_SIZE;
+    let emptyRounds = 0;
+    let rounds = 0;
 
     while (true) {
       this.checkCancelled();
+      rounds += 1;
+      if (rounds > WEIYUN_UPLOAD_MAX_ROUNDS) {
+        throw new BridgeRpcError('上传轮数超限仍未完成', ERROR_KINDS.mcpError);
+      }
       const pre = await this.callTool('weiyun.upload', preArgs);
       if (pre.file_id) {
         knownFileId = String(pre.file_id);
@@ -980,8 +1199,13 @@ export class WeiyunClient {
           Boolean(item && typeof item === 'object') && Number((item as Record<string, unknown>).len ?? 0) > 0,
       );
       if (!active.length) {
-        throw new BridgeRpcError('上传响应没有可用分片，且不是完成状态', ERROR_KINDS.mcpError);
+        emptyRounds += 1;
+        if (emptyRounds > 5) {
+          throw new BridgeRpcError('上传连续多轮没有可用分片，且不是完成状态', ERROR_KINDS.mcpError);
+        }
+        continue;
       }
+      emptyRounds = 0;
 
       const minOffset = Math.min(...active.map((item) => Number(item.offset)));
       if (previousMinOffset === minOffset) {
@@ -1062,14 +1286,8 @@ export class WeiyunClient {
           if (!nxtRaw) return;
           const nxt = nxtRaw as Record<string, unknown>;
           const nextOffset = Number(nxt.offset);
-          let nextLen = Number(nxt.len ?? 0);
-          if (nextLen === 0) {
-            if (nextOffset >= 0 && nextOffset < fileSize) {
-              nextLen = Math.min(blockSize, fileSize - nextOffset);
-            } else {
-              return;
-            }
-          }
+          const nextLen = Number(nxt.len ?? 0);
+          if (nextLen === 0) return;
 
           const sameAsLast =
             lastPair !== null && lastPair[0] === nextOffset && lastPair[1] === nextLen;
@@ -1174,11 +1392,13 @@ export class WeiyunClient {
   async prefetchDownloadLinks(
     files: Array<string | { fileId?: string; file_id?: string; pdirKey?: string; pdir_key?: string }>,
     pdirKey = '',
-  ): Promise<void> {
+  ): Promise<Map<string, string>> {
     const defaultPk = typeof pdirKey === 'string' ? pdirKey : '';
     const now = Date.now();
     const pending: Array<{ fid: string; pk: string }> = [];
     const seen = new Set<string>();
+    const resolved = new Set<string>();
+    const failures = new Map<string, string>();
 
     for (const item of files ?? []) {
       const { fid, pk } = this.extractPrefetchItem(item, defaultPk);
@@ -1199,10 +1419,19 @@ export class WeiyunClient {
         });
       } catch (err) {
         if (isFatalWeiyunApiError(err)) throw err;
+        const msg = cleanErrorMessage(err instanceof Error ? err.message : String(err), '批量获取下载链接失败');
+        for (const entry of batch) {
+          if (!resolved.has(entry.fid)) failures.set(entry.fid, `批量取链失败（${msg.slice(0, 120)}），已跳过逐个重试以避免请求风暴`);
+        }
         continue;
       }
       const entries = Array.isArray(result.items) ? result.items : null;
-      if (!entries) continue;
+      if (!entries) {
+        for (const entry of batch) {
+          if (!resolved.has(entry.fid)) failures.set(entry.fid, '批量取链响应缺少 items，已跳过逐个重试以避免请求风暴');
+        }
+        continue;
+      }
       const fetchedAt = Date.now();
       for (const raw of entries) {
         if (!raw || typeof raw !== 'object') continue;
@@ -1212,9 +1441,18 @@ export class WeiyunClient {
         const cookie = entry.cookie ?? '';
         if (fid && isAllowedWeiyunUrl(url) && cookie) {
           this.downloadLinks.set(fid, { url: String(url), cookie: String(cookie), time: fetchedAt });
+          resolved.add(fid);
+          failures.delete(fid);
+        }
+      }
+      for (const entry of batch) {
+        if (!resolved.has(entry.fid) && !failures.has(entry.fid)) {
+          failures.set(entry.fid, '批量取链未返回该文件的下载地址，已跳过逐个重试以避免请求风暴');
         }
       }
     }
+    for (const fid of resolved) failures.delete(fid);
+    return failures;
   }
 
   private async getDownloadLink(
@@ -1364,8 +1602,9 @@ export class WeiyunClient {
     parentDirKey: string,
   ): Promise<ReadObjectsBytesItem[]> {
     if (!items.length) return [];
+    let prefetchFailures = new Map<string, string>();
     try {
-      await this.prefetchDownloadLinks(
+      prefetchFailures = await this.prefetchDownloadLinks(
         items.map((it) => ({ file_id: it.fileId, pdir_key: parentDirKey })),
         parentDirKey,
       );
@@ -1383,6 +1622,12 @@ export class WeiyunClient {
         const index = cursor++;
         if (index >= items.length) return;
         const it = items[index];
+        const preErr = prefetchFailures.get(it.fileId);
+        const cachedLink = this.downloadLinks.get(it.fileId);
+        if (preErr && (!cachedLink || Date.now() - cachedLink.time >= DOWNLOAD_LINK_TTL_MS)) {
+          out[index] = { fileId: it.fileId, filename: it.filename, text: null, error: preErr };
+          continue;
+        }
         try {
           const bytes = await this.downloadFileBytes(it, parentDirKey);
           const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);

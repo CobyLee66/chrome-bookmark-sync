@@ -51,8 +51,8 @@ import {
   saveResolutions,
 } from '../storage/db';
 import type { BranchState, SyncReport } from '../storage/db';
-import { formatBridgeError } from '../runtime/errors';
-import { isFatalWeiyunApiError } from '../weiyun/weiyunClient';
+import { BridgeRpcError, formatBridgeError } from '../runtime/errors';
+import { getWeiyunCallStats, isFatalWeiyunApiError } from '../weiyun/weiyunClient';
 import { queryFolderPermission } from '../storage/localFolderHandle';
 import { createRepoBackend, CachedRepo } from '../repo/index';
 import { WeiyunRepoBackend } from '../repo/weiyun';
@@ -99,7 +99,24 @@ let activeTaskCount = 0;
 let inFlightSync: Promise<SyncReport> | null = null;
 let pendingSyncCount = 0;
 let lastJournalPruneAt = 0;
-let manualRateLimitUntil = 0;
+
+const RATE_LIMIT_COOLDOWN_MS = 10 * 60 * 1000;
+
+function getEffectiveRateLimitCooldownUntil(meta: {
+  rateLimitCooldownUntil?: number | null;
+  autoPausedUntil?: number | null;
+  lastErrorKind?: string | null;
+}): number {
+  const explicit = Number(meta.rateLimitCooldownUntil ?? 0) || 0;
+  const legacy =
+    meta.lastErrorKind === 'rate-limited' ? Number(meta.autoPausedUntil ?? 0) || 0 : 0;
+  return Math.max(explicit, legacy);
+}
+
+function formatRateLimitCooldownText(remainMs: number): string {
+  const mins = Math.max(1, Math.ceil(remainMs / 60000));
+  return `微云请求频率超限冷却中（剩余约 ${mins} 分钟），本次未发起微云网络请求以免延长限流；冷却结束后再试，上次成功同步时间不受影响。`;
+}
 
 function enqueueExclusive<T>(fn: () => Promise<T>): Promise<T> {
   queuedTaskCount += 1;
@@ -227,7 +244,6 @@ async function saveMetaLastReport(report: SyncReport): Promise<void> {
 async function saveCleanSuccessMeta(repoId: string, report: SyncReport): Promise<void> {
   const meta = await getMeta();
   const onboardedRepoIds = Array.from(new Set([...(meta.onboardedRepoIds ?? []), repoId]));
-  manualRateLimitUntil = 0;
   await saveMeta({
     repoId,
     onboardedRepoIds,
@@ -236,6 +252,7 @@ async function saveCleanSuccessMeta(repoId: string, report: SyncReport): Promise
     lastError: null,
     lastErrorKind: null,
     autoPausedUntil: 0,
+    rateLimitCooldownUntil: 0,
     notifiedConflictKey: null,
   });
 }
@@ -245,9 +262,10 @@ async function handleEngineError(err: unknown, startedAt: number): Promise<SyncR
   const message = formatted.message;
   const meta = await getMeta();
   let autoPausedUntil = meta.autoPausedUntil ?? 0;
+  let rateLimitCooldownUntil = meta.rateLimitCooldownUntil ?? 0;
   if (formatted.kind === 'rate-limited') {
-    autoPausedUntil = Date.now() + 10 * 60 * 1000;
-    manualRateLimitUntil = Date.now() + 60 * 1000;
+    autoPausedUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+    rateLimitCooldownUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
   } else if (formatted.kind === 'quota-exhausted') {
     autoPausedUntil = Date.now() + 30 * 60 * 1000;
   } else if (formatted.kind === 'credential-expired') {
@@ -265,6 +283,7 @@ async function handleEngineError(err: unknown, startedAt: number): Promise<SyncR
     lastError: message,
     lastErrorKind: formatted.kind,
     autoPausedUntil,
+    rateLimitCooldownUntil,
     lastReport: report,
   });
   await refreshBadge();
@@ -692,18 +711,19 @@ async function runSyncInternal(trigger: string, opts?: SyncOptions): Promise<Syn
   }
 
   const meta0 = await getMeta();
+  const rateLimitCooldownUntil = getEffectiveRateLimitCooldownUntil(meta0);
+  if (rateLimitCooldownUntil > Date.now()) {
+    return makeSyncReport(
+      {
+        ok: false,
+        status: 'paused',
+        message: formatRateLimitCooldownText(rateLimitCooldownUntil - Date.now()),
+      },
+      startedAt,
+    );
+  }
   if (trigger !== 'manual') {
     if ((meta0.autoPausedUntil ?? 0) > Date.now()) {
-      if (meta0.lastErrorKind === 'rate-limited') {
-        return makeSyncReport(
-          {
-            ok: false,
-            status: 'paused',
-            message: '微云请求频率超限冷却中，自动同步已临时暂停，请稍后再试',
-          },
-          startedAt,
-        );
-      }
       return makeSyncReport(
         { ok: false, status: 'paused', message: '自动同步因额度或授权原因暂停中，请稍后再试' },
         startedAt,
@@ -715,15 +735,6 @@ async function runSyncInternal(trigger: string, opts?: SyncOptions): Promise<Syn
         startedAt,
       );
     }
-  } else if (baseSettings.backendType === 'weiyun' && Date.now() < manualRateLimitUntil) {
-    return makeSyncReport(
-      {
-        ok: false,
-        status: 'paused',
-        message: '刚触发微云频率限制，请冷却约 1 分钟后再手动重试（本次未发起网络请求）',
-      },
-      startedAt,
-    );
   }
 
   try {
@@ -1408,6 +1419,7 @@ export async function getViewState(forceCheck = false): Promise<ViewState> {
       lastReport: meta.lastReport,
       lastError: meta.lastError,
       lastErrorKind: meta.lastErrorKind,
+      rateLimitCooldownUntil: meta.rateLimitCooldownUntil ?? 0,
       needsOnboarding,
       repoId: meta.repoId,
       onboardedRepoIds: meta.onboardedRepoIds ?? [],
@@ -1450,7 +1462,9 @@ export async function getConflictPageData(): Promise<ConflictPageData> {
   };
 }
 
-export async function getOnboardingPreview(): Promise<OnboardingPreview> {
+export async function getOnboardingPreview(opts?: {
+  localOnly?: boolean;
+}): Promise<OnboardingPreview> {
   const settings = await loadSettings(true);
   const meta = await getMeta();
   const branch = await getBranch();
@@ -1477,28 +1491,51 @@ export async function getOnboardingPreview(): Promise<OnboardingPreview> {
     settings.backendType === 'local-file'
       ? settings.localRepoId
       : settings.weiyunBinding?.repoId ?? meta.repoId;
+
+  if (opts?.localOnly) {
+    const needsOnboarding =
+      localRepoConfigured && Boolean(await kvGet<boolean>('needsOnboarding'));
+    return {
+      needsOnboarding,
+      reason: needsOnboarding
+        ? '当前浏览器尚未完成接入确认；点击「刷新预览」读取远端历史后选择接入方式'
+        : '当前仅显示本机状态（未请求远端）；点击右上角「刷新预览」可读取远端仓库统计',
+      remoteLoaded: false,
+      repoId,
+      localRepoConfigured,
+      localBookmarkCount,
+      localFolderCount,
+      remoteCommitCount: 0,
+      remoteBookmarkCount: 0,
+      remoteFolderCount: 0,
+      remoteTipCount: 0,
+      recommendedMode: localBookmarkCount === 0 ? 'remote-wins' : 'smart-merge',
+    };
+  }
+
   let remoteCommitCount = 0;
   let remoteBookmarkCount = 0;
   let remoteFolderCount = 0;
   let remoteTipCount = 0;
   let remoteError = '';
+  let remoteLoaded = false;
 
-  if (localRepoConfigured) {
+  const rateLimitCooldownUntil = getEffectiveRateLimitCooldownUntil(meta);
+  if (rateLimitCooldownUntil > Date.now()) {
+    remoteError = formatRateLimitCooldownText(rateLimitCooldownUntil - Date.now());
+  } else if (localRepoConfigured) {
     try {
       const cached = new CachedRepo(createRepoBackend(settings));
       const describe = await cached.ensureReady();
       repoId = describe.repoId;
-      try {
-        const allCommitIds = await cached.listCommitIds();
-        remoteCommitCount = allCommitIds.length;
-      } catch {
-        remoteCommitCount = 0;
-      }
+      const allCommitIds = await cached.listCommitIds();
+      remoteCommitCount = allCommitIds.length;
       const remote = await loadRemoteState(cached, settings);
       remoteTipCount = remote.remoteTips.length;
       const rc = countNodeKinds(remote.remoteMergedTree);
       remoteBookmarkCount = rc.bookmarks;
       remoteFolderCount = rc.folders;
+      remoteLoaded = true;
     } catch (err) {
       remoteError = err instanceof Error ? err.message : String(err);
     }
@@ -1508,7 +1545,7 @@ export async function getOnboardingPreview(): Promise<OnboardingPreview> {
   const alreadyOnboarded =
     (repoId !== null && onboardedIds.includes(repoId)) ||
     branch.localBaseCommits.length > 0;
-  const needsOnboarding = remoteTipCount > 0 && !alreadyOnboarded;
+  const needsOnboarding = !remoteError && remoteTipCount > 0 && !alreadyOnboarded;
 
   let reason = '';
   if (!localRepoConfigured) {
@@ -1524,13 +1561,18 @@ export async function getOnboardingPreview(): Promise<OnboardingPreview> {
   }
 
   let recommendedMode: 'remote-wins' | 'local-wins' | 'smart-merge' = 'smart-merge';
-  if (remoteTipCount === 0) recommendedMode = 'local-wins';
+  if (remoteError) recommendedMode = 'remote-wins';
+  else if (remoteTipCount === 0) recommendedMode = 'local-wins';
   else if (localBookmarkCount === 0) recommendedMode = 'remote-wins';
 
-  await kvSet('needsOnboarding', needsOnboarding).catch(() => undefined);
+  if (!remoteError) {
+    await kvSet('needsOnboarding', needsOnboarding).catch(() => undefined);
+  }
   return {
     needsOnboarding,
     reason,
+    ...(remoteError ? { remoteError } : {}),
+    remoteLoaded,
     repoId,
     localRepoConfigured,
     localBookmarkCount,
@@ -1585,6 +1627,19 @@ async function runOnboardingInternal(mode: OnboardingMode): Promise<SyncReport> 
   if (!isBackendConfigured(settings)) {
     return makeSyncReport(
       { ok: false, status: 'not-configured', message: '请先配置本地文件夹仓库或腾讯微云仓库' },
+      startedAt,
+    );
+  }
+
+  const metaOb = await getMeta();
+  const obCooldownUntil = getEffectiveRateLimitCooldownUntil(metaOb);
+  if (obCooldownUntil > Date.now()) {
+    return makeSyncReport(
+      {
+        ok: false,
+        status: 'paused',
+        message: formatRateLimitCooldownText(obCooldownUntil - Date.now()),
+      },
       startedAt,
     );
   }
@@ -1787,17 +1842,38 @@ function sortCommitsDesc(list: Commit[]): Commit[] {
   });
 }
 
-export async function listHistory(limit = 100): Promise<HistoryItem[]> {
+export async function listHistory(
+  limit = 100,
+  opts?: { localOnly?: boolean },
+): Promise<HistoryItem[]> {
   const settings = await loadSettings(true);
   const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 100)));
   const branch = await getBranch();
+
+  if (opts?.localOnly) {
+    const ids = await getCachedCommitIds();
+    const map = await getCachedCommits(ids);
+    const sorted = sortCommitsDesc(Array.from(map.values())).slice(0, safeLimit);
+    return sorted.map((c) => toHistoryItem(c, [], branch.localBaseCommits));
+  }
+
+  const meta = await getMeta();
+  const rateLimitCooldownUntil = getEffectiveRateLimitCooldownUntil(meta);
+  if (rateLimitCooldownUntil > Date.now()) {
+    throw new BridgeRpcError(
+      formatRateLimitCooldownText(rateLimitCooldownUntil - Date.now()),
+      'rate-limited',
+      190054,
+    );
+  }
 
   if (isBackendConfigured(settings)) {
     try {
       const cached = new CachedRepo(createRepoBackend(settings));
       return await listHistoryFromRepo(cached, safeLimit, branch.localBaseCommits);
-    } catch {
-      // Fall through to local IndexedDB cache below.
+    } catch (err) {
+      if (isFatalWeiyunApiError(err)) throw err;
+      // Non-fatal backend errors still fall back to local IndexedDB cache below.
     }
   }
 
@@ -2200,6 +2276,8 @@ export async function getDiagnostics(): Promise<Record<string, unknown>> {
     lastSyncAt: meta.lastSyncAt,
     lastError: meta.lastError,
     lastErrorKind: meta.lastErrorKind,
+    lastReport: meta.lastReport ?? null,
+    weiyunCallStats: getWeiyunCallStats(),
     autoPausedUntil: meta.autoPausedUntil,
     onboardedRepoIds: meta.onboardedRepoIds ?? [],
     mergeOptions: mergeOptsOf(settings),

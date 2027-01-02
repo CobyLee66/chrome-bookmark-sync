@@ -83,11 +83,17 @@ export function formatBridgeError(err: unknown): { kind: string; message: string
         kind,
         message: '腾讯微云今日 MCP 调用额度已用完，已暂停自动同步；请额度恢复后再试，或改用本地文件夹仓库。',
       };
-    case 'rate-limited':
+    case 'rate-limited': {
+      const cleaned = cleanErrorMessage(rawMsg, '');
+      if (cleaned.includes('冷却') && cleaned.includes('剩余')) {
+        return { kind, message: cleaned };
+      }
       return {
         kind,
-        message: '腾讯微云请求频率超限（190054），已临时暂停自动同步冷却；请几分钟后手动重试，或考虑增大同步间隔。',
+        message:
+          '腾讯微云下载取链接口请求频率超限（190054），已进入 10 分钟静默冷却；冷却期内不会发送下载取链请求，请等待冷却结束后再同步。',
       };
+    }
     case 'repo-mismatch': {
       const detail = cleanErrorMessage(rawMsg, '仓库或账号标识不一致');
       return {

@@ -17,10 +17,12 @@ export function HistorySection(props: {
   items: HistoryItem[] | null;
   loading: boolean;
   error: string | null;
+  isLocalOnly?: boolean;
   onRefresh: () => Promise<void>;
+  onDismissError?: () => void;
   onStateChanged: () => Promise<void>;
 }) {
-  const { items, loading, error, onRefresh, onStateChanged } = props;
+  const { items, loading, error, isLocalOnly, onRefresh, onDismissError, onStateChanged } = props;
   const [openIds, setOpenIds] = useState<Record<string, boolean>>({});
   const [diffs, setDiffs] = useState<Record<string, HistoryDiffResult>>({});
   const [diffLoading, setDiffLoading] = useState<Record<string, boolean>>({});
@@ -94,7 +96,11 @@ export function HistorySection(props: {
     <SectionCard
       id="history"
       title="提交历史"
-      description="最近 80 条仓库版本记录。点击短哈希可复制完整 commit ID。"
+      description={
+        isLocalOnly
+          ? '当前显示本机缓存的提交记录（未与远端核对，不消耗微云请求）；点击「刷新历史」从远端读取最新版本。'
+          : '最近 80 条仓库版本记录（已与远端核对）。点击短哈希可复制完整 commit ID。'
+      }
       actions={
         <button
           type="button"
@@ -115,7 +121,11 @@ export function HistorySection(props: {
       />
 
       {error ? (
-        <Banner tone="danger" title="加载历史失败">
+        <Banner
+          tone="warning"
+          title="远端历史刷新失败（当前展示本机缓存记录，未标记远端 HEAD）"
+          {...(onDismissError ? { onClose: onDismissError } : {})}
+        >
           {error}
         </Banner>
       ) : null}
@@ -151,7 +161,7 @@ export function HistorySection(props: {
                       {copiedId === item.id ? '已复制 ✓' : shortHash(item.id, 10)}
                     </button>
                     <span className="commit-message">{item.message || '（无提交说明）'}</span>
-                    {item.isCurrentTip ? <Badge tone="info">远端 HEAD</Badge> : null}
+                    {!isLocalOnly && item.isCurrentTip ? <Badge tone="info">远端 HEAD</Badge> : null}
                     {item.isLocalBase ? <Badge tone="success">本机基线</Badge> : null}
                     {item.resolutionCount > 0 ? (
                       <Badge tone="warning">含 {item.resolutionCount} 条冲突解决</Badge>

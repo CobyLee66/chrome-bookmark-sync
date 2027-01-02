@@ -77,6 +77,8 @@ export async function startMockWeiyun(options = {}) {
     securityViolations: 0,
     callsByToken: {},
     mcpRequests: 0,
+    reqHeaderCount: 0,
+    invalidReqHeaderCount: 0,
     resetCounters() {
       stats.toolCalls = {};
       stats.uploadCalls = 0;
@@ -85,6 +87,8 @@ export async function startMockWeiyun(options = {}) {
       stats.securityViolations = 0;
       stats.callsByToken = {};
       stats.mcpRequests = 0;
+      stats.reqHeaderCount = 0;
+      stats.invalidReqHeaderCount = 0;
     },
   };
 
@@ -604,6 +608,23 @@ export async function startMockWeiyun(options = {}) {
       const toolName = String(body?.params?.name ?? '');
       const toolArgs =
         body?.params?.arguments && typeof body.params.arguments === 'object' ? body.params.arguments : {};
+
+      if ('req_header' in toolArgs) {
+        const rh = toolArgs.req_header;
+        if (
+          rh &&
+          typeof rh === 'object' &&
+          typeof rh.qua === 'string' &&
+          rh.qua.length > 0 &&
+          !/\s/.test(rh.qua) &&
+          typeof rh.version === 'string' &&
+          rh.version.length > 0
+        ) {
+          stats.reqHeaderCount += 1;
+        } else {
+          stats.invalidReqHeaderCount += 1;
+        }
+      }
 
       stats.toolCalls[toolName] = (stats.toolCalls[toolName] || 0) + 1;
       if (toolName === 'weiyun.upload') stats.uploadCalls++;

@@ -23,6 +23,7 @@ export interface ViewState {
     lastReport: SyncReport | null;
     lastError: string | null;
     lastErrorKind: string | null;
+    rateLimitCooldownUntil?: number;
     needsOnboarding: boolean;
     repoId: string | null;
     onboardedRepoIds: string[];
@@ -85,6 +86,8 @@ export interface ConflictPageData {
 export interface OnboardingPreview {
   needsOnboarding: boolean;
   reason: string;
+  remoteError?: string;
+  remoteLoaded?: boolean;
   repoId: string | null;
   localRepoConfigured: boolean;
   localBookmarkCount: number;
@@ -146,9 +149,9 @@ export type UiRequest =
   | { type: 'sync.dismissError' }
   | { type: 'conflicts.get' }
   | { type: 'conflicts.resolve'; decisions: Record<string, ConflictDecision> }
-  | { type: 'onboarding.preview' }
+  | { type: 'onboarding.preview'; localOnly?: boolean }
   | { type: 'onboarding.run'; mode: 'remote-wins' | 'local-wins' | 'smart-merge' }
-  | { type: 'history.list'; limit?: number }
+  | { type: 'history.list'; limit?: number; localOnly?: boolean }
   | { type: 'history.diff'; commitId: string }
   | { type: 'history.rollback'; commitId: string }
   | { type: 'history.compact'; keepDays: number; minKeepCount: number; preview: boolean }

@@ -515,6 +515,7 @@ async function main() {
     await pageBOnb.setViewportSize({ width: VIEW_W, height: VIEW_H });
     await pageBOnb.reload({ waitUntil: 'domcontentloaded' });
     await pageBOnb.waitForSelector('#onboarding .mode-card');
+    await pageBOnb.getByRole('button', { name: '刷新预览' }).click();
     await pageBOnb.waitForFunction(
       () => {
         const nums = Array.from(document.querySelectorAll('#onboarding .compare-grid .metric-num')).map((n) => n.textContent.trim());
@@ -739,6 +740,11 @@ async function main() {
     const pageAHis = await H.openExtPage(profA.context, profA.extensionId, 'options.html#history');
     await pageAHis.setViewportSize({ width: VIEW_W, height: VIEW_H });
     await pageAHis.waitForSelector('#history .commit-item');
+    await pageAHis.getByRole('button', { name: '刷新历史' }).click();
+    await pageAHis.locator('#history .badge', { hasText: '远端 HEAD' }).first().waitFor({
+      state: 'visible',
+      timeout: 30000,
+    });
     await pageAHis.waitForFunction(
       (minCount) => document.querySelectorAll('#history .commit-item').length >= minCount,
       Math.min(4, historyItems.length),
