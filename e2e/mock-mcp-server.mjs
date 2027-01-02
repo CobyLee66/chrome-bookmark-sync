@@ -137,8 +137,11 @@ export async function startMockWeiyun(options = {}) {
   }
 
   function handleList(args) {
-    const rawLimit = Number(args.limit ?? 50);
-    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 50;
+    const rawLimit = args.limit === undefined || args.limit === null ? 50 : Number(args.limit);
+    if (!Number.isFinite(rawLimit) || rawLimit < 1 || rawLimit > 50) {
+      throw new BusinessError(40001, 'limit must be between 1 and 50');
+    }
+    const limit = Math.floor(rawLimit);
     const rawOffset = Number(args.offset ?? 0);
     const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
     const getType = Number(args.get_type ?? 0);
@@ -372,6 +375,9 @@ export async function startMockWeiyun(options = {}) {
   function handleDownload(args) {
     stats.downloadLinkCalls += 1;
     const items = Array.isArray(args.items) ? args.items : [];
+    if (items.length > 50) {
+      throw new BusinessError(40001, 'items length must be between 1 and 50');
+    }
     const out = [];
     for (const item of items) {
       const fileId = String(item?.file_id ?? '');
@@ -392,6 +398,9 @@ export async function startMockWeiyun(options = {}) {
 
   function handleDelete(args) {
     const list = Array.isArray(args.file_list) ? args.file_list : [];
+    if (list.length > 50) {
+      throw new BusinessError(40001, 'file_list length must be between 1 and 50');
+    }
     let freedSpace = 0;
     let freedCount = 0;
     for (const item of list) {

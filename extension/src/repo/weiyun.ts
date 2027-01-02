@@ -486,8 +486,8 @@ export class WeiyunRepoBackend implements RemoteRepoBackend {
       pendingPairs.push({ file_id: fid, pdir_key: parentDirKey });
     }
 
-    for (let start = 0; start < pendingPairs.length; start += 100) {
-      const batch = pendingPairs.slice(start, start + 100);
+    for (let start = 0; start < pendingPairs.length; start += 50) {
+      const batch = pendingPairs.slice(start, start + 50);
       try {
         await this.client.deleteFilesBatch(batch, false);
         ok += batch.length;

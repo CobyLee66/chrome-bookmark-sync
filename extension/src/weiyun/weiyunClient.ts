@@ -14,7 +14,8 @@ export const DOWNLOAD_PREFETCH_BATCH_SIZE = 50;
 export const DEFAULT_TIMEOUT_MS = 120_000;
 export const WEIYUN_RATE_LIMIT_CLIENT_COOLDOWN_MS = 60_000;
 export const WEIYUN_LIST_CACHE_TTL_MS = 5_000;
-export const WEIYUN_LIST_PAGE_LIMIT = 100;
+// Real Weiyun server rejects limit outside [1, 50] instead of clamping ("limit must be between 1 and 50").
+export const WEIYUN_LIST_PAGE_LIMIT = 50;
 
 const RETRYABLE_BUSINESS_CODES = new Set([117406, 50000]);
 const rateLimitCooldownUntil = new Map<string, number>();
@@ -401,7 +402,7 @@ export class WeiyunClient {
     if (code !== null && RETRYABLE_BUSINESS_CODES.has(code) && attempt < 3) {
       return 'retry';
     }
-    const head = `微云操作失败（代码=${code !== null ? code : '未知'}）`;
+    const head = code !== null ? `微云操作失败（代码=${code}）` : '微云操作失败';
     throw new BridgeRpcError(
       this.redact(message ? `${head}：${message}` : head),
       ERROR_KINDS.mcpError,

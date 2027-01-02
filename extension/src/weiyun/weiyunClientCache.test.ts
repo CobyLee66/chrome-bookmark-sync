@@ -273,3 +273,52 @@ describe('WeiyunClient 目录/列表缓存、写时更新与上传去复核', ()
     expect(listCalls(mock)).toBe(listsBefore);
   });
 });
+
+
+describe('微云服务端 limit 1–50 真实约束回归（防 limit:100 漏到真实环境）', () => {
+  it('分页 limit 为 50，65 个文件跨 2 页完整取回不重不漏，mock 强制拒绝 limit>50', async () => {
+    const { WEIYUN_LIST_PAGE_LIMIT } = await import('./weiyunClient');
+    expect(WEIYUN_LIST_PAGE_LIMIT).toBeGreaterThanOrEqual(1);
+    expect(WEIYUN_LIST_PAGE_LIMIT).toBeLessThanOrEqual(50);
+
+    const token = freshToken();
+    const mock = await startFreshMock(token);
+    const client = makeClient(token, mock.url);
+    const dir = await client.ensureDir('PageLimitRepo');
+
+    for (let start = 0; start < 65; start += 10) {
+      await Promise.all(
+        Array.from({ length: Math.min(10, 65 - start) }, (_, k) => {
+          const i = start + k;
+          const bytes = new TextEncoder().encode(`{"index":${i},"pad":"${'x'.repeat(i % 17)}"}`);
+          return client.uploadBytes(bytes, { parentDirKey: dir.key, parentKey: dir.parentKey, remoteName: `obj-${i}.json` });
+        }),
+      );
+    }
+
+    mock.stats.resetCounters();
+    const res = await client.listDir(dir, { bypassCache: true });
+    expect(res.files.length).toBe(65);
+    expect(new Set(res.files.map((f) => f.fileId)).size).toBe(65);
+    expect(listCalls(mock)).toBe(2);
+  });
+
+  it('mock 服务端本身拒绝 limit:100 与 limit:0，错误消息与真实微云一致', async () => {
+    const token = freshToken();
+    const mock = await startFreshMock(token);
+    for (const badLimit of [100, 0, 51]) {
+      const resp = await fetch(mock.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', WyHeader: 'mcp_token=' + token },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'weiyun.list', arguments: { limit: badLimit, offset: 0, get_type: 0 } },
+        }),
+      });
+      const text = await resp.text();
+      expect(text).toContain('limit must be between 1 and 50');
+    }
+  });
+});

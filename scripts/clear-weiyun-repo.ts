@@ -5,7 +5,7 @@ import type { DirInfo, WeiyunListResult } from '../extension/src/weiyun/weiyunCl
 
 const FORMAT_COPY_RE = /^format\(\d+\)\.json$/;
 const REPO_SUBDIRS = ['commits', 'snapshots', 'refs', '_archive'] as const;
-const BATCH_SIZE = 100;
+const BATCH_SIZE = 50;
 
 interface CliOptions {
   help: boolean;
